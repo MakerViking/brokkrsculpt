@@ -424,7 +424,7 @@ fast-drag row sits close enough to its budget that a busy desktop decides it.
 | Clay | blends toward a plane held just outside the surface, adding only |
 | Smooth | blends toward the average of the neighbouring values |
 | Inflate | offsets the level set, moving every point along its own normal |
-| Pinch | squeezes the field toward the brush axis, sharpening ridges |
+| Pinch | gathers the surface toward the stroke's line, narrowing a ridge stroked along and sharpening a crease |
 | Flatten | blends toward the tangent plane under the cursor |
 | Move | grabs the material and pulls it with the pointer |
 

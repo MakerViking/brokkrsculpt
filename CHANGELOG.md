@@ -23,6 +23,34 @@ before it, see the
 
 ## Unreleased
 
+### Fixed: Clay piled up and Pinch spread
+
+**Clay no longer runs away.** Each stamp of Clay built toward a plane held a
+third of the brush radius off the surface, and the next stamp re-placed that
+plane from the surface the last one had just raised, so a stroke climbed its
+own work. Near the top of the strength slider a single pass could rise several
+millimetres and leave the model altogether. Clay now builds no further per
+stamp than Draw would, so a pass rises with strength steadily, the way Draw's
+does.
+
+To keep the brush feeling the same for anyone who never touches the slider,
+**Clay's default strength is now 0.65** (it was 0.15, shared with the other
+brushes). A pass at the default still lays about 0.6 mm on the default
+document's 30 mm sphere with a 3 mm brush, as before; the top of the slider
+now lays about 0.7 mm instead of running off. If you are used to turning Clay
+to a particular number, the same number now builds much less than it used to.
+
+One limit remains: with a wide brush on a curved surface, a pass of Clay still
+lays noticeably more than Draw at the same strength. It is far tamer than
+before, but not yet the same.
+
+**Pinch now gathers instead of spreading.** It had its direction backwards:
+stroking along a ridge made the ridge wider with every pass, and inverting it
+narrowed it. Pinch now gathers material toward the line you are stroking, so a
+ridge drawn along gets narrower and keeps its height, a crease gets sharper,
+and nothing is ever carried across the line. Inverted, it spreads them. With
+symmetry on, the mirrored stroke pinches its mirrored ridge just as hard.
+
 ### Fixed: models tore apart in the macOS viewport
 
 On a Mac, a model of more than about 65,000 vertices -- which is nearly every
