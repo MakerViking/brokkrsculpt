@@ -108,6 +108,11 @@ real hardware.
 
 ### Fixed
 
+- **The section headings in the properties panel now brighten under the
+  pointer.** BODIES, PATTERN, PEN and the rest were always meant to lift to
+  white when you point at them, which is how you can tell they fold, and they
+  never did. They look exactly as before until you point at one.
+
 - **A dialog or menu taller than its window now scrolls.** In a short window
   the welcome screen lost its Close button and both ticks, the right-click
   menu lost its last rows while masking, and the bug report lost Send and

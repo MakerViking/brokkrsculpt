@@ -2984,7 +2984,13 @@ impl Brokkr {
                     theme::ICON_INLINE,
                     theme::TEXT_MUTE,
                 ),
-                text(which.title()).size(theme::CAPTION_SIZE).color(theme::TEXT_MUTE),
+                // **No colour of its own, and that is the whole of the hover.**
+                // A text's own colour beats the one its button hands down
+                // (`iced_core-0.14.0/src/widget/text.rs:355`), and this used to
+                // set `TEXT_MUTE` here -- the colour `section_heading` gives at
+                // rest anyway -- so the seven headings never lifted at all,
+                // while this comment and the style's both said they did.
+                text(which.title()).size(theme::CAPTION_SIZE),
             ]
             .align_y(Alignment::Center)
             .spacing(theme::S2),
@@ -4393,14 +4399,18 @@ mod tests {
     /// the application never draws with. It needs neither a display nor a
     /// GPU from the machine the suite runs on.
     ///
-    /// **Nothing here ever draws.** These tests say where things are and what
-    /// a press reaches. They say nothing about how anything looks, and a
-    /// layout is only as wide as the fonts on the machine that made it. So a
-    /// number asserted below comes from a token, a fixed size or the box the
-    /// layout itself gave a neighbour, and never from the width of a word or
-    /// from how many lines a label took: a machine with no text font at all
-    /// measures every glyph as a blank an em wide, and a label that is one
-    /// line everywhere else wraps to two there.
+    /// **Almost nothing here draws.** These tests say where things are and
+    /// what a press reaches, and a layout is only as wide as the fonts on the
+    /// machine that made it. So a number asserted below comes from a token, a
+    /// fixed size or the box the layout itself gave a neighbour, and never from
+    /// the width of a word or from how many lines a label took: a machine with
+    /// no text font at all measures every glyph as a blank an em wide, and a
+    /// label that is one line everywhere else wraps to two there.
+    ///
+    /// The exceptions are the few that say what colour a line of text is, and
+    /// they go through [`drawn`] and [`assert_drawn_in`], which say why they
+    /// can be trusted on any font and why they cannot run on a machine with
+    /// none.
     fn renderer() -> iced::Renderer {
         pollster::block_on(<iced::Renderer as Headless>::new(
             theme::FONT,
@@ -4561,6 +4571,178 @@ mod tests {
                 (published, captured)
             })
             .collect()
+    }
+
+    /// An element as the software renderer draws it, with what [`Found`] says
+    /// about its layout.
+    struct Drawn {
+        found: Found,
+        /// RGBA, row by row, one pixel per layout pixel.
+        pixels: Vec<u8>,
+        width: usize,
+        height: usize,
+    }
+
+    /// Lay an element out in `window`, give it one redraw with the pointer at
+    /// `pointer`, and draw it over `behind`.
+    ///
+    /// **The redraw is where a button's look comes from.** A button works out
+    /// whether it is under the pointer on every event, but only keeps the
+    /// answer on a redraw (`iced_widget-0.14.2/src/button.rs:342-360`), and one
+    /// that has never had one draws as disabled. So this sends exactly one,
+    /// with the pointer where the test puts it, which is what the window does
+    /// before every frame.
+    fn drawn(
+        element: &mut Element<'_, Message>,
+        window: Size,
+        pointer: Option<iced::Point>,
+        behind: iced::Color,
+    ) -> Drawn {
+        let mut renderer = renderer();
+        let mut tree = Tree::new(&*element);
+        let node =
+            element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, window));
+        let cursor =
+            pointer.map_or(iced::mouse::Cursor::Unavailable, iced::mouse::Cursor::Available);
+        let viewport = Rectangle::with_size(window);
+
+        let mut published = Vec::new();
+        let mut shell = iced::advanced::Shell::new(&mut published);
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(iced::time::Instant::now())),
+            Layout::new(&node),
+            cursor,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+
+        let mut found = Found::default();
+        element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme::theme(),
+            &iced::advanced::renderer::Style { text_color: theme::TEXT },
+            Layout::new(&node),
+            cursor,
+            &viewport,
+        );
+        let (width, height) = (window.width as u32, window.height as u32);
+        let pixels = renderer.screenshot(iced::Size::new(width, height), 1.0, behind);
+        assert_eq!(pixels.len(), width as usize * height as usize * 4, "not one pixel per point");
+        Drawn { found, pixels, width: width as usize, height: height as usize }
+    }
+
+    impl Drawn {
+        /// Every pixel any part of `area` falls on, as RGB.
+        fn within(&self, area: Rectangle) -> Vec<[i64; 3]> {
+            let left = area.x.floor().max(0.0) as usize;
+            let top = area.y.floor().max(0.0) as usize;
+            let right = ((area.x + area.width).ceil() as usize).min(self.width);
+            let bottom = ((area.y + area.height).ceil() as usize).min(self.height);
+            (top..bottom)
+                .flat_map(|y| (left..right).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let at = (y * self.width + x) * 4;
+                    let channel = |offset: usize| i64::from(self.pixels[at + offset]);
+                    [channel(0), channel(1), channel(2)]
+                })
+                .collect()
+        }
+
+        /// The colour most of `area` is, which in a box around a line of text
+        /// is the surface the text sits on: glyphs cover a small part of it.
+        fn surface(&self, area: Rectangle) -> [i64; 3] {
+            let mut counts = std::collections::HashMap::new();
+            for pixel in self.within(area) {
+                *counts.entry(pixel).or_insert(0_usize) += 1;
+            }
+            counts.into_iter().max_by_key(|(_, count)| *count).expect("an empty area").0
+        }
+
+        /// How much lighter than its surface `area` is, summed over every
+        /// pixel and all three channels.
+        fn ink(&self, area: Rectangle) -> i64 {
+            let surface = self.surface(area);
+            self.within(area)
+                .into_iter()
+                .map(|pixel| (0..3).map(|c| pixel[c] - surface[c]).sum::<i64>())
+                .sum()
+        }
+    }
+
+    /// Assert that the line of text whose words start with `starts` is drawn
+    /// in `colour`, in `drawn`.
+    ///
+    /// # By A/B, against the same words drawn in that colour on purpose
+    ///
+    /// Reading a pixel and comparing it to the token would not work: a stem at
+    /// ten pixels is rarely a whole pixel wide, so no pixel of a line of text
+    /// is the colour it was drawn in, and how close any comes depends on the
+    /// font. So this draws the same words a second time, in the same font and
+    /// size, in the same box and over the same surface, in `colour`, and
+    /// compares how much ink the two put down. The software renderer blends a
+    /// glyph's coverage straight over what is under it
+    /// (`iced_tiny_skia-0.14.0/src/text.rs:283-300`), so two runs of the same
+    /// glyphs in the same place differ by colour alone, pixel for pixel, and
+    /// their ink is in the ratio of their colours' rise above the surface.
+    /// That makes the number asserted a fraction worked out from the tokens --
+    /// `TEXT_MUTE` drawn where `TEXT_DIM` was meant comes to about 0.64 -- and
+    /// the same on any font.
+    ///
+    /// **On none it cannot run, and says so.** A machine with no text font
+    /// draws no glyphs, and both runs put down no ink at all. That fails
+    /// rather than passing, with a message that names the cause.
+    ///
+    /// `clip` is the visible part of the line, when it is in a scrollable that
+    /// shows only some of it.
+    fn assert_drawn_in(
+        drawn: &Drawn,
+        starts: &str,
+        style: (iced::Font, f32),
+        colour: iced::Color,
+        clip: Option<Rectangle>,
+    ) {
+        let (font, size) = style;
+        let matches: Vec<&(String, Rectangle)> =
+            drawn.found.texts.iter().filter(|(words, _)| words.starts_with(starts)).collect();
+        assert_eq!(matches.len(), 1, "{starts:?} is drawn {} times", matches.len());
+        let (words, bounds) = matches[0].clone();
+        let area =
+            clip.map_or(Some(bounds), |clip| bounds.intersection(&clip)).unwrap_or_else(|| {
+                panic!("{starts:?} at {bounds:?} is not inside the area it is clipped to")
+            });
+        let surface = drawn.surface(area);
+        let behind = iced::Color::from_rgb8(surface[0] as u8, surface[1] as u8, surface[2] as u8);
+
+        // Tall enough for the whole of the line even where `drawn` showed
+        // only part of it, so the two are wrapped and placed identically.
+        let window = Size::new(
+            drawn.width as f32,
+            (drawn.height as f32).max((bounds.y + bounds.height).ceil() + 1.0),
+        );
+        let mut reference: Element<'_, Message> =
+            container(text(words.clone()).font(font).size(size).color(colour).width(bounds.width))
+                .padding(Padding { left: bounds.x, top: bounds.y, ..Padding::ZERO })
+                .into();
+        let reference = self::drawn(&mut reference, window, None, behind);
+        let placed = reference.found.texts.iter().find(|(each, _)| *each == words).map(|f| f.1);
+        assert_eq!(placed, Some(bounds), "the reference for {starts:?} was not laid out alike");
+
+        let (actual, wanted) = (drawn.ink(area), reference.ink(area));
+        assert!(
+            wanted > 0,
+            "{starts:?} put down no ink in {colour:?}: this machine has no font to draw it in, \
+             and this test cannot run without one"
+        );
+        let fraction = actual as f64 / wanted as f64;
+        assert!(
+            (fraction - 1.0).abs() < 0.03,
+            "{starts:?} is drawn at {fraction:.3} of the ink {colour:?} puts down on {behind:?}"
+        );
     }
 
     const PRESS: iced::mouse::Event = iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left);
@@ -5869,5 +6051,29 @@ mod tests {
             close_to((left + right) / 2.0, (from + to) / 2.0),
             "the offer is not half way between the tick and Close: {offer:?}"
         );
+    }
+
+    /// **A section heading lifts to `TEXT` under the pointer, and rests in
+    /// `TEXT_MUTE` as it always did.**
+    ///
+    /// The style said so and the comment on the heading said so, and neither
+    /// was true on screen: the title set `TEXT_MUTE` as its own colour, and a
+    /// text's own colour beats the one its button hands down. A test of the
+    /// style alone passed throughout, which is why this one draws it.
+    #[test]
+    fn a_section_heading_lifts_to_text_under_the_pointer_and_rests_where_it_was() {
+        let app = app();
+        let which = PanelSection::Export;
+        let window = Size::new(258.0, 80.0);
+        let caption = (theme::FONT, theme::CAPTION_SIZE);
+
+        let mut view = app.section(which, || text("inside").into());
+        let rest = drawn(&mut view, window, None, theme::PANEL);
+        assert_drawn_in(&rest, which.title(), caption, theme::TEXT_MUTE, None);
+
+        let over = centre(rest.found.text(which.title()));
+        let mut view = app.section(which, || text("inside").into());
+        let lit = drawn(&mut view, window, Some(over), theme::PANEL);
+        assert_drawn_in(&lit, which.title(), caption, theme::TEXT, None);
     }
 }
