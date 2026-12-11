@@ -194,6 +194,42 @@ def window_rect():
     return tuple(int(p) for p in parts)
 
 
+def session_locked():
+    """Whether the graphical session is locked, as logind sees it.
+
+    **A locked session passes the focus check.** KWin still names the
+    application as the active window while the lock screen takes every key,
+    so `activate` alone would send a script's keys into the password field.
+    Seen on 2026-12-11: a `key esc` reported `ok`, the welcome card stayed up,
+    and the next answer from KWin named a full-screen `kwin_wayland` window.
+    A pointer-only "is the desktop quiet" check passes too, because a locked
+    desktop is perfectly still. So the lock is asked about separately, and
+    before anything is raised or typed.
+
+    Any Wayland session reporting `LockedHint=yes` counts. A machine where
+    logind cannot be asked is not treated as locked: the focus check still
+    stands behind this one.
+    """
+    try:
+        listed = subprocess.run(
+            ["loginctl", "list-sessions", "--no-legend"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+        for line in listed.splitlines():
+            fields = line.split()
+            if not fields:
+                continue
+            shown = subprocess.run(
+                ["loginctl", "show-session", fields[0], "-p", "Type", "-p", "LockedHint"],
+                capture_output=True, text=True, timeout=10,
+            ).stdout
+            if "Type=wayland" in shown and "LockedHint=yes" in shown:
+                return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return False
+
+
 def activate():
     """Bring the window forward, and CHECK that it came.
 
@@ -338,6 +374,11 @@ class Device:
 
 
 def run(path):
+    if session_locked():
+        raise SystemExit(
+            "not driving: the session is locked, and the lock screen would take "
+            "every key. Unlock it and run again."
+        )
     activate()
     x, y, w, h = window_rect()
     print(f"window at {x},{y} size {w}x{h}", flush=True)

@@ -142,6 +142,13 @@ had raised the window, so either no window of that class is open or the
 request itself could not be run. It quotes what KWin answered. That is a
 reason to look at the request and says nothing about who is at the desk.
 
+**A locked session looks focused and quiet.** KWin keeps naming the
+application as the active window under the lock screen, and the pointer does
+not move, so neither check notices. Keys go to the password field and a
+capture returns the last frame before the lock. Both tools ask logind for
+`LockedHint` first and stop with "the session is locked". The idle lock here
+is 15 minutes, so a long build between two drives is enough to meet it.
+
 **Absolute, never relative.** libinput accelerates relative motion, so a delta
 of 500 does not travel 500 pixels. The device is absolute over the logical
 desktop union, read from `kscreen-doctor`.

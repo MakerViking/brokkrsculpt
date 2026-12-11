@@ -45,6 +45,20 @@ if ! pgrep -x brokkrsculpt >/dev/null; then
     exit 1
 fi
 
+# A locked session is not a quiet one. KWin keeps naming the application as
+# the active window under the lock screen, so the focus checks below pass, and
+# the grab returns the last frame drawn before the lock: on 2026-12-11 two
+# captures taken under a lock were byte-identical and reported success. Asked
+# of logind before anything is raised. Where logind cannot answer, the focus
+# checks still stand.
+for session in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}' || true); do
+    shown=$(loginctl show-session "$session" -p Type -p LockedHint 2>/dev/null || true)
+    if [[ "$shown" == *"Type=wayland"* && "$shown" == *"LockedHint=yes"* ]]; then
+        echo "not capturing: the session is locked, so the image would be the last frame before the lock" >&2
+        exit 1
+    fi
+done
+
 SCRIPT=$(mktemp /tmp/kwin-activate-XXXXXX.js)
 trap 'rm -f "$SCRIPT"' EXIT
 cat >"$SCRIPT" <<EOF
