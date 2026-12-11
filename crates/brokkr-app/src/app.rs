@@ -2309,10 +2309,14 @@ impl Brokkr {
             // Drives the frame rate readout and keeps the viewport presenting
             // while a stroke is in flight.
             iced::window::frames().map(|_| Message::Frame),
-            // The window manager's close button. `main` sets
-            // `exit_on_close_request(false)`, so this is the ONLY thing that
-            // ends the application -- if this subscription is ever dropped the
-            // window becomes unclosable.
+            // Every close the window manager asks for: Alt+F4, the taskbar,
+            // a session ending. `main` sets `exit_on_close_request: false`
+            // inside its window settings, so this is the ONLY thing that ends
+            // the application -- if this subscription is ever dropped the
+            // window becomes unclosable. (It said "sets
+            // `exit_on_close_request(false)`" until 2026-12-11, and that
+            // builder call was being undone by the `.window` after it, so
+            // until then this never fired: see `main::application`.)
             iced::window::close_requests().map(Message::CloseRequested),
             // Keyboard shortcuts, on events the widget tree IGNORED. They
             // lived in the shader widget for a year, captured window-wide,
