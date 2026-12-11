@@ -68,8 +68,9 @@ real hardware.
 
   Someone on Windows asked for this because they couldn't read the text, and
   they were right that there was no way to change it. They also said the
-  contrast is low. That's true of the faintest text, and this build doesn't
-  change it.
+  contrast is low. That's true of the faintest text, and this build brightens
+  it in the menus and in what a dialog asks you to decide (see Changed below);
+  hints and the status line are still in it.
 
   Driven on Linux (KDE Wayland, display scaling 1.5) at every step: the brush,
   the move handles, the cube and the menus all land under the pointer, and
@@ -238,6 +239,11 @@ real hardware.
   faintest grey the application has, which is fainter than a line of text
   should be. They are now in the brighter grey the unsaved-changes prompt
   already used. Hints, the shortcut list and the status line are unchanged.
+
+- **The File and Help menus are easier to read.** Their names in the title bar
+  and every entry in them were in that same faintest grey, and are now in the
+  brighter one, as SindriCAD draws its menu bar. They still light up under the
+  pointer as before.
 
 - **Bug reports now say how the display is set up:** the interface scale, the
   system's display scaling and the window size. The report that asked for

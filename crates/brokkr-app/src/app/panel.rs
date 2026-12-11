@@ -388,7 +388,7 @@ impl Brokkr {
                         .style(if self.top_menu == Some(menu) {
                             theme::tool_button_active
                         } else {
-                            theme::section_heading
+                            theme::menu_item
                         })
                         .on_press(Message::TopMenuToggled(menu)),
                 )
@@ -1372,7 +1372,7 @@ impl Brokkr {
             button(text(label).size(theme::TEXT_SIZE_SMALL))
                 .width(Length::Fill)
                 .padding(Padding { top: 3.0, bottom: 3.0, left: theme::S3, right: theme::S3 })
-                .style(theme::section_heading)
+                .style(theme::menu_item)
                 .on_press(message)
         };
         let separator = || {
@@ -1416,7 +1416,7 @@ impl Brokkr {
                                     left: theme::S3,
                                     right: theme::S3,
                                 })
-                                .style(theme::section_heading)
+                                .style(theme::menu_item)
                                 .on_press(Message::OpenRecent(path.clone())),
                         )
                     });
@@ -6207,5 +6207,42 @@ mod tests {
             theme::TEXT_DIM,
             Some(preview),
         );
+    }
+
+    /// **The menus rest in `TEXT_DIM` and lift to `TEXT` under the pointer**:
+    /// File and Help in the bar, and the entries of both menus, a recent file
+    /// among them.
+    ///
+    /// All of them rested in `TEXT_MUTE`, 3.41:1 on the menu and 3.67:1 on
+    /// the bar, because they borrowed the section headings' style. Each now
+    /// has `theme::menu_item`, and this says it reached the screen.
+    #[test]
+    fn the_menus_rest_in_text_dim_and_lift_to_text_under_the_pointer() {
+        fn both_ways<'a>(view: impl Fn() -> Element<'a, Message>, label: &str) {
+            let window = Size::new(1024.0, 768.0);
+            let small = (theme::FONT, theme::TEXT_SIZE_SMALL);
+            let rest = drawn(&mut view(), window, None, theme::BG);
+            assert_drawn_in(&rest, label, small, theme::TEXT_DIM, None);
+            let over = centre(rest.found.text(label));
+            let lit = drawn(&mut view(), window, Some(over), theme::BG);
+            assert_drawn_in(&lit, label, small, theme::TEXT, None);
+        }
+
+        let mut brokkr = app();
+        // Recorded into a list with no file behind it, so nothing is written
+        // anywhere.
+        let mut recent = crate::recent::Recent::load_from(None);
+        recent.record(&crate::paths::absolute("models/a-recent-sculpt.brokkr"));
+        brokkr.recent = recent;
+
+        for label in ["File", "Help"] {
+            both_ways(|| brokkr.header(), label);
+        }
+        for label in ["Open…", "Save As…", "a-recent-sculpt.brokkr"] {
+            both_ways(|| brokkr.top_menu_panel(TopMenu::File), label);
+        }
+        for label in ["Welcome screen", "Report a bug…"] {
+            both_ways(|| brokkr.top_menu_panel(TopMenu::Help), label);
+        }
     }
 }

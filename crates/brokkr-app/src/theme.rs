@@ -73,7 +73,9 @@ pub const TEXT_DIM: Color = rgb(0x9a, 0xa3, 0xaf);
 /// text in this application is 10 or 11 px, where it reads fainter still (see
 /// the note on typography below). So what a delete, merge or split will cost,
 /// what an imported model's orientation was guessed from, and what a bug
-/// report will send and to whom are all [`TEXT_DIM`], at 6.46:1 on a card.
+/// report will send and to whom are all [`TEXT_DIM`], at 6.46:1 on a card; so
+/// is every menu entry at rest (see [`menu_item`]), with this kept for one that
+/// is disabled.
 ///
 /// The value is SindriCAD's and both applications share it, which is why the
 /// fix for faint text was in where this is used, and not in what it is.
@@ -424,6 +426,44 @@ pub fn section_heading(
     }
 }
 
+/// An entry in a menu that drops from the bar, and the bar's own File and Help.
+///
+/// **`TEXT_DIM` at rest, as SindriCAD draws its menu bar.** These used
+/// [`section_heading`], which rests in `TEXT_MUTE`, and that put every menu
+/// item at 3.41:1 on the menu's [`PANEL_2`] and the two labels in the bar at
+/// 3.67:1 on [`PANEL`]: under the 4.5:1 a line of text needs, on the words a
+/// newcomer has to read before anything else. SindriCAD's bar buttons are
+/// `--text-dim` and its menu items `--text` (`src/styles.css:315-320` and
+/// `:365-379`). Both are `TEXT_DIM` here, at 6.46:1 and 6.96:1, which clears
+/// the bar and keeps a menu a tier below the `TEXT` of a dialog's title; going
+/// the rest of the way to SindriCAD's items would be one line below.
+///
+/// **A style of its own rather than a brighter `section_heading`**, because
+/// that one is shared with the panel's section headings and with every
+/// icon-only button in the body list, which all want the quieter rest.
+///
+/// Hovered and pressed lift to `TEXT`, as before. **Disabled drops to
+/// `TEXT_MUTE`**, as SindriCAD's disabled item does, and that is the one thing
+/// `section_heading` could not have done for a menu: its disabled colour is its
+/// rest colour, so a disabled entry would have read exactly like an enabled
+/// one. No entry is disabled today -- the File menu leaves out what it cannot
+/// do, as "Recover autosave" does -- so this is the rule for the first that is.
+pub fn menu_item(
+    _theme: &iced::Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    use iced::widget::button::Status;
+    iced::widget::button::Style {
+        background: None,
+        text_color: match status {
+            Status::Hovered | Status::Pressed => TEXT,
+            Status::Active => TEXT_DIM,
+            Status::Disabled => TEXT_MUTE,
+        },
+        ..Default::default()
+    }
+}
+
 /// The shape of every button style in this module.
 ///
 /// Worth a name because a style passed as a *value* rather than called needs
@@ -645,5 +685,30 @@ pub fn body_thumbnail(_theme: &iced::Theme) -> iced::widget::container::Style {
         background: Some(BG_DEEP.into()),
         border: iced::Border { color: LINE, width: 1.0, radius: RADIUS_SM.into() },
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use iced::widget::button::Status;
+
+    /// **A disabled menu entry is drawn in `TEXT_MUTE`, one at rest in
+    /// `TEXT_DIM` and one under the pointer in `TEXT`**: three states, three
+    /// colours.
+    ///
+    /// Asked of the style and not of the screen, because no entry is disabled
+    /// today and so no screen shows one. The style the menus used before this
+    /// one gave a disabled entry its rest colour, and the first entry that
+    /// could not be pressed would have looked as if it could.
+    #[test]
+    fn a_disabled_menu_entry_is_fainter_than_one_at_rest_which_is_fainter_than_one_pointed_at() {
+        let theme = theme();
+        let colour = |status: Status| menu_item(&theme, status).text_color;
+        assert_eq!(colour(Status::Disabled), TEXT_MUTE);
+        assert_eq!(colour(Status::Active), TEXT_DIM);
+        assert_eq!(colour(Status::Hovered), TEXT);
+        assert_eq!(colour(Status::Pressed), TEXT);
     }
 }
