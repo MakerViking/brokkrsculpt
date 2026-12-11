@@ -4702,14 +4702,14 @@ mod tests {
     /// is the colour it was drawn in, and how close any comes depends on the
     /// font. So this draws the same words a second time, in the same font and
     /// size, in the same box and over the same surface, in `colour`, and
-    /// compares how much ink the two put down. The software renderer blends a
-    /// glyph's coverage straight over what is under it
-    /// (`iced_tiny_skia-0.14.0/src/text.rs:283-300`), so two runs of the same
-    /// glyphs in the same place differ by colour alone, pixel for pixel, and
-    /// their ink is in the ratio of their colours' rise above the surface.
-    /// That makes the number asserted a fraction worked out from the tokens --
-    /// `TEXT_MUTE` drawn where `TEXT_DIM` was meant comes to about 0.64 -- and
-    /// the same on any font.
+    /// compares how much ink the two put down. The software renderer makes a
+    /// glyph's coverage its alpha and blends that straight over what is under
+    /// it (`iced_tiny_skia-0.14.0/src/text.rs:289-305`, drawn at `:223`), so
+    /// two runs of the same glyphs in the same place differ by colour alone,
+    /// pixel for pixel, and their ink is in the ratio of their colours' rise
+    /// above the surface. That makes the number asserted a fraction worked out
+    /// from the tokens -- `TEXT_MUTE` drawn where `TEXT_DIM` was meant comes to
+    /// about 0.64 -- and the same on any font.
     ///
     /// **On none it cannot run, and says so.** A machine with no text font
     /// draws no glyphs, and both runs put down no ink at all. That fails
