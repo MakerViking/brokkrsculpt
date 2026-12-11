@@ -2056,17 +2056,39 @@ impl Brokkr {
             .spacing(theme::S1)
         };
 
+        // **Each label is given its button's whole width and centred in it.**
+        // Four across this menu are 43.5 pixels a button, and 40 once the
+        // menu scrolls and its bar takes 14. A button's own padding is ten
+        // either side, which left a label 23.5, and a word that cannot break
+        // is drawn past the box it is given: "Smooth", 36.7 wide in the
+        // fallback font of the desktop this was seen on, ran out through its
+        // button's edge and into "Linear" beside it, at every interface scale.
+        // With no padding at the sides the label has the whole button, and
+        // its margin is what centring leaves: 3.4 either side of that word,
+        // and 1.6 in the menu that scrolls. Above and below it keeps the
+        // toolkit's own, so the row is the height of every other row of
+        // buttons in the menu.
+        //
+        // The panel's copy of this row, `falloff_row`, has 50.5 a button. There
+        // the same word overruns its padding and stays inside its button, so
+        // that row is as it was.
         let falloff =
             FalloffCurve::ALL.into_iter().fold(row![].spacing(theme::S1), |assembled, curve| {
                 assembled.push(
-                    button(text(curve.label()).size(theme::CAPTION_SIZE))
-                        .width(Length::Fill)
-                        .style(if curve == self.brush.falloff {
-                            theme::tool_button_active
-                        } else {
-                            theme::tool_button
-                        })
-                        .on_press(Message::FalloffChanged(curve)),
+                    button(
+                        text(curve.label())
+                            .size(theme::CAPTION_SIZE)
+                            .width(Length::Fill)
+                            .align_x(Alignment::Center),
+                    )
+                    .padding(Padding { left: 0.0, right: 0.0, ..button::DEFAULT_PADDING })
+                    .width(Length::Fill)
+                    .style(if curve == self.brush.falloff {
+                        theme::tool_button_active
+                    } else {
+                        theme::tool_button
+                    })
+                    .on_press(Message::FalloffChanged(curve)),
                 )
             });
 
@@ -2196,8 +2218,10 @@ impl Brokkr {
     /// filter the ONE absolute amount slider below them drives. Two columns
     /// rather than one row of four, and not only for the plan's sake: the four
     /// across the 178 px this block gets is 44 px a button, and "Sharpen" does
-    /// not fit in it -- the falloff row above gets away with the same layout
-    /// because its longest label is a character shorter.
+    /// not fit in it -- the falloff row above is four across all the same, and
+    /// did not get away with it either: "Smooth", a character shorter, ran
+    /// into the button beside it until its label was given the whole of its
+    /// own, with no padding at the sides.
     ///
     /// One shared slider rather than four labelled ones, because `const HEIGHT`
     /// is sized once for the whole block and four of them is 160 px of it.
@@ -4727,6 +4751,55 @@ mod tests {
             close_to(wrapped.height, 2.0 * one_line.height),
             "the status was not given two whole lines at 1024 wide, so nothing here wrapped: \
              {wrapped:?}"
+        );
+    }
+
+    /// **Each falloff label in the tool's menu has the whole width of its
+    /// button**, and the four buttons share the row evenly.
+    ///
+    /// The menu is 210 wide with 12 of padding, so four buttons with a gap of
+    /// four between them are 43.5 each, and 40 once the menu scrolls and its
+    /// bar takes 14. A button keeps ten pixels either side of its label unless
+    /// told otherwise, which left a label 23.5, and a caption that will not
+    /// break is drawn past the box it is given and not squeezed into it.
+    /// "Smooth" is 36.7 wide in the fallback font of the desktop this was seen
+    /// on: it ran through its own button's edge and on into "Linear", at 150%
+    /// and at 200% alike, and "Linear" and "Sharp" ran into their own padding.
+    ///
+    /// Nothing here is the width of a word. What is pinned is what the layout
+    /// gave each label: the button's whole width, edge to edge across the
+    /// row, with the row's gap between one and the next.
+    #[test]
+    fn a_falloff_label_in_the_tool_menu_has_its_whole_button() {
+        let app = app();
+        let mut menu = app.tool_menu(Vec2::ZERO);
+        // Tall enough that the menu fits and has no scrollbar to make room
+        // for.
+        let (_, found) = laid_out(&mut menu, Size::new(1024.0, 1600.0));
+
+        let inside = 210.0 - 2.0 * theme::S4;
+        let each = (inside - 3.0 * theme::S1) / 4.0;
+        let mut left = theme::S4;
+        for curve in FalloffCurve::ALL {
+            let label = found.text(curve.label());
+            assert!(
+                close_to(label.x, left) && close_to(label.width, each),
+                "{:?} was given {} from {}, and its button is {each} from {left}",
+                curve.label(),
+                label.width,
+                label.x
+            );
+            assert!(
+                has_a_whole_line(label, theme::CAPTION_SIZE),
+                "{:?} was squeezed to a height of {}",
+                curve.label(),
+                label.height
+            );
+            left += each + theme::S1;
+        }
+        assert!(
+            close_to(left - theme::S1, 210.0 - theme::S4),
+            "the four buttons do not end at the menu's padding"
         );
     }
 

@@ -118,6 +118,11 @@ real hardware.
   at two lines. The bar is the same height whichever it shows, so the viewport
   under it no longer moves when a long message arrives.
 
+- **"Smooth" no longer runs into "Linear" in the right-click menu.** The four
+  falloff buttons there were narrower than their longest label, which was
+  drawn across the edge of the button beside it. Each label now has the whole
+  width of its own button.
+
 - **Resizing the window no longer cuts a move in two or commits a half-typed
   name.** With the move gizmo up, a resize closed the move as its own undo
   step, and a name being typed in the BODIES list was taken as finished. The
