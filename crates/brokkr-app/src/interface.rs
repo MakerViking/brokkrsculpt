@@ -893,11 +893,15 @@ mod tests {
         }
     }
 
-    /// **The failed save is pinned here because nothing else can reach it.**
-    /// [`save`] is inert under test, so the application's own tests only ever
-    /// see the `Ok` wording -- and the `Err` wording is the one whose exact
-    /// words matter, because "could not" is what the header looks for to draw
-    /// a status in the error colour.
+    /// **The words of every line a change can end on, and the failed save's
+    /// above all.** "could not" is what the header looks for to draw a status
+    /// in the error colour, so the `Err` wording is the one whose exact words
+    /// matter.
+    ///
+    /// Only the words are pinned here. What the application does once a save
+    /// has failed -- that it goes on saying so while the chord repeats, and
+    /// writes again as soon as it can -- is pinned in `app.rs`, whose tests
+    /// reach the failure through [`SavesFail`] and the real `update`.
     #[test]
     fn a_save_that_fails_is_worded_so_the_status_line_turns_red() {
         let failed = said(Scale(125), &Err("could not write /nowhere: read-only".to_string()));
