@@ -9029,11 +9029,13 @@ impl Brokkr {
     /// welcome screen a first run opens on, and the bug report that Escape
     /// does not close.
     ///
-    /// Accepted, then, but not left as it was. The gesture is not always
-    /// stale: the button may still be down, and a card that the keyboard
-    /// dismisses hands the pointer back to it. Escape cancels the unsaved-work
-    /// prompt without touching `drag`, so a lasso begun before the window was
-    /// asked to close went on after the prompt had gone, with half its points
+    /// Accepted, then, but not left as it was. Stale or not, the gesture can
+    /// outlive the card, because a card can go up and come down again with
+    /// nothing looking at `drag`. An import that finishes asks which way is
+    /// up over whatever was being held. A button on a card is pressed after a
+    /// release that `on_pointer` never saw. And Escape cancels the
+    /// unsaved-work prompt and leaves what is under it alone: a lasso that
+    /// prompt was raised over went on after it had gone, with half its points
     /// in the old scale's pixels and half in the new, and the release cut a
     /// region nobody drew. A gizmo handle held the same way moved its body by
     /// the difference between the two scales. So an accepted change ends such
@@ -12992,14 +12994,19 @@ mod tests {
 
     /// **A change accepted under a card ends a cut that was being drawn.**
     ///
-    /// A card does not always mean the gesture under it is over. The window
-    /// manager's close shortcut raises the unsaved-work prompt with the mouse
-    /// button still down, Escape cancels that prompt without touching the
-    /// drag, and the lasso carries on. A change of scale in between is
-    /// accepted, because a card is up -- and the path then held points in the
-    /// old scale's pixels with new ones arriving after them, and the release
-    /// cut along a line nobody drew.
+    /// A card does not always mean the gesture under it is over. One can go
+    /// up with the mouse button still down, because not every card is raised
+    /// by a press: an import that finishes asks which way is up over whatever
+    /// was being held. And one can come down without ending what is under
+    /// it: Escape cancels the unsaved-work prompt without touching the drag,
+    /// and the lasso carries on. A change of scale in between is accepted,
+    /// because a card is up -- and the path then held points in the old
+    /// scale's pixels with new ones arriving after them, and the release cut
+    /// along a line nobody drew.
     ///
+    /// The prompt is the card used here, raised by sending the request to
+    /// close with the button down, because it is the one that Escape takes
+    /// away while leaving the gesture, and that is what the control needs.
     /// The control is the same sequence without the change: the path comes
     /// back whole and the release cuts. So what the step throws away was a
     /// gesture that would have gone on, and not one that was dead already.
@@ -25491,11 +25498,13 @@ mod gizmo_tests {
     /// **A handle held when a card went up is let go by a change of scale.**
     ///
     /// The second gesture that measures against a pixel it stored: a handle
-    /// drag is absolute from where the button went down. Closing the window
-    /// with unsaved work raises the prompt over a held button, Escape cancels
-    /// the prompt and leaves the drag, and the next motion is measured from
-    /// the old scale's pixel to a new scale's one. The body jumped by the
-    /// difference and the release baked it.
+    /// drag is absolute from where the button went down. The unsaved-work
+    /// prompt, raised here by sending the request to close while the button
+    /// is held, goes up over the drag and leaves it, Escape cancels the
+    /// prompt and leaves it too, and the next motion is measured from the old
+    /// scale's pixel to a new scale's one. The body jumped by the difference
+    /// and the release baked it. What raises a card over a held button when
+    /// no test does is said on `step_interface_scale`.
     ///
     /// The control is the same sequence without the change of scale, in
     /// which the drag does carry on and does move the body: what the step
