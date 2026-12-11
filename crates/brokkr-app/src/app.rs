@@ -12732,6 +12732,158 @@ mod tests {
         assert_eq!(app.scale_factor(), 1.0);
     }
 
+    /// Every card and menu the scale buttons have to work over or beside, with
+    /// its tree built at every step of the table.
+    ///
+    /// **Built and dropped, and that is all this one claims.** It catches a
+    /// tree that panics on the way up -- a state none of the other builders
+    /// reach, such as the stepper at the far end of the table inside each of
+    /// its two homes -- and it says nothing about where anything lands. Where
+    /// things land is asked of the laid-out tree, in `panel.rs`'s own tests.
+    ///
+    /// What makes it worth having is the second assertion of each pair: a
+    /// state that was not actually raised builds the plain window instead,
+    /// and that would pass for ever. The scale is stepped BEFORE the state is
+    /// raised, because a change of scale closes the tool menu -- stepping
+    /// afterwards would build five trees without the menu this is named for.
+    ///
+    /// The recent list is full because the File menu's height is the list's
+    /// length, and a full one is what stops fitting first.
+    #[test]
+    fn every_card_and_menu_still_builds_at_every_scale() {
+        use crate::interface::ScaleStep;
+        use brokkr_core::PrimitiveKind;
+
+        fn two_bodies_with_the_upper_one_selected(app: &mut Brokkr) {
+            update(app, Message::PrimitiveAdded(PrimitiveKind::Cube));
+            let upper = app.doc.nodes()[0].id;
+            update(app, Message::BodySelected(upper));
+        }
+        fn a_full_recent_list(app: &mut Brokkr) {
+            // A list with no file behind it, so recording into it writes
+            // nothing anywhere.
+            let mut recent = crate::recent::Recent::load_from(None);
+            for index in 0..10 {
+                recent.record(&crate::paths::absolute(&format!("models/sculpt-{index}.brokkr")));
+            }
+            app.recent = recent;
+        }
+
+        type State = (&'static str, fn(&mut Brokkr), fn(&Brokkr) -> bool);
+        let states: [State; 10] = [
+            ("the welcome screen", |app| app.welcome = true, |app| app.welcome),
+            (
+                "the unsaved-work prompt",
+                |app| {
+                    press(app, centre_of_viewport());
+                    release(app);
+                    update(app, Message::NewSculpt);
+                },
+                |app| app.confirm.is_some(),
+            ),
+            (
+                "the delete prompt",
+                |app| {
+                    two_bodies_with_the_upper_one_selected(app);
+                    app.delete_prompt_bytes = 0;
+                    update(app, Message::BodyDeleted);
+                },
+                |app| app.pending_delete.is_some(),
+            ),
+            (
+                "the merge prompt",
+                |app| {
+                    two_bodies_with_the_upper_one_selected(app);
+                    app.merge_prompt_bytes = 0;
+                    update(app, Message::BodyMergedDown);
+                },
+                |app| app.pending_merge.is_some(),
+            ),
+            (
+                "the split preview",
+                |app| {
+                    // One body in two loose parts: a cube placed clear of the
+                    // ball and merged into it.
+                    two_bodies_with_the_upper_one_selected(app);
+                    update(app, Message::BodyMergedDown);
+                    update(app, Message::BodySplit);
+                },
+                |app| app.pending_split.is_some(),
+            ),
+            (
+                // With a description typed, which is what adds the payload
+                // preview and makes this the tallest of the fixed cards.
+                "the bug report",
+                |app| {
+                    update(app, Message::BugReportOpened);
+                    if let Some(draft) = &mut app.bug_report {
+                        draft.description = iced::widget::text_editor::Content::with_text(
+                            "the text is too small to read",
+                        );
+                    }
+                },
+                |app| app.assemble_report().is_some(),
+            ),
+            (
+                "the orientation prompt",
+                |app| app.adopt_import(imported_with(Some(brokkr_core::Facing::Back))),
+                |app| app.orient_prompt.is_some(),
+            ),
+            (
+                "the File menu",
+                |app| {
+                    a_full_recent_list(app);
+                    update(app, Message::TopMenuToggled(TopMenu::File));
+                },
+                |app| app.top_menu == Some(TopMenu::File) && app.recent.paths().len() == 10,
+            ),
+            (
+                "the Help menu",
+                |app| {
+                    a_full_recent_list(app);
+                    update(app, Message::TopMenuToggled(TopMenu::Help));
+                },
+                |app| app.top_menu == Some(TopMenu::Help),
+            ),
+            (
+                "the tool menu while masking",
+                |app| {
+                    update(app, Message::ToolChanged(Tool::Mask));
+                    app.on_pointer(PointerEvent::Pressed {
+                        button: PointerButton::Right,
+                        position: centre_of_viewport(),
+                        size: SIZE,
+                    });
+                    app.on_pointer(PointerEvent::Released { button: PointerButton::Right });
+                },
+                |app| app.menu.is_some() && app.tool == Tool::Mask,
+            ),
+        ];
+
+        for (steps, percent) in [100_u16, 125, 150, 175, 200].into_iter().enumerate() {
+            for (what, raise, raised) in states {
+                let mut app = app();
+                for _ in 0..steps {
+                    update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+                }
+                assert_eq!(
+                    app.interface_scale.percent(),
+                    percent,
+                    "{steps} steps up did not arrive at {percent}%"
+                );
+
+                raise(&mut app);
+                assert!(
+                    raised(&app),
+                    "{what} was not raised at {percent}%, so the tree built here is not its own: \
+                     {}",
+                    app.status
+                );
+                drop(app.view());
+            }
+        }
+    }
+
     /// The bug-report card was in neither guard: the pointer early return
     /// named `confirm` and `orient_prompt` only, so a press beside the card
     /// carved the model the report was about while the user described it.

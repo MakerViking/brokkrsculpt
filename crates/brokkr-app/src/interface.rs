@@ -320,7 +320,6 @@ pub fn launch_window(scale: Scale) -> (iced::Size, bool) {
 /// "ctrl" on every platform, as every other key label in the application says
 /// it, although on a Mac the key is cmd. The percentage is the default's own,
 /// so the line cannot outlive a change to the table.
-#[allow(dead_code)] // STAGE-2: remove this allow
 pub fn hint() -> String {
     format!("ctrl + larger, ctrl - smaller, ctrl 0 back to {}", Scale::DEFAULT)
 }
