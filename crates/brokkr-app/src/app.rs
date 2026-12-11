@@ -25405,6 +25405,31 @@ mod gizmo_tests {
             "the pointer brought half the height and the gizmo did not follow: \
              {at_full_height} became {at_half_height}"
         );
+
+        // A press carries a size as well, and has its own line that adopts
+        // it. The right button, because in that corner it starts an orbit and
+        // touches nothing of the gizmo's: a left press there would choose a
+        // body or refuse, and the question is only whether the size arrived.
+        //
+        // The wheel is the third event with a size and is not asked. It moves
+        // the camera, which rebuilds the gizmo whatever became of the size,
+        // so it could not fail.
+        let mut app = self::app();
+        arm(&mut app);
+        app.on_pointer(PointerEvent::Moved { position: corner, size: SIZE });
+        let at_full_height = gizmo_reach(&app);
+        app.on_pointer(PointerEvent::Pressed {
+            button: PointerButton::Right,
+            position: corner,
+            size: Vector::new(SIZE.x / 2.0, SIZE.y / 2.0),
+        });
+        let at_half_height = gizmo_reach(&app);
+        assert!(
+            (at_half_height / at_full_height - 2.0).abs() < 0.01,
+            "a press brought half the height and the gizmo did not follow: \
+             {at_full_height} became {at_half_height}"
+        );
+        app.on_pointer(PointerEvent::Released { button: PointerButton::Right });
     }
 
     /// **A handle the pointer was resting on is put out by a change of
