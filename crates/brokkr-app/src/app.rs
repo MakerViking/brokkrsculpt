@@ -136,6 +136,29 @@ pub(crate) const MAX_MASK_STRENGTH: f32 = 1.0;
 /// not one. See the field.
 pub(crate) const MASK_STRENGTH_SLOT: usize = BrushKind::ALL.len();
 
+/// The brush whose strength a saved view carries: a project file's and every
+/// timeline key's `brush_strength`.
+///
+/// **A view holds one strength and does not say which brush it belongs to,
+/// and that used to be harmless.** It was the live brush's number, and
+/// restoring it put it into whatever brush happened to be live at the time.
+/// While Draw and Clay both defaulted to 0.15 a leak between them changed
+/// nothing anyone could feel. Clay's default is now 0.65, so the same leak made
+/// Draw about four times too strong after opening a file saved on Clay, and
+/// Clay about four times too weak after opening one saved on Draw.
+///
+/// Recording the brush in the view would change the layout of every file and
+/// key, which is a container version and, because the updater can downgrade,
+/// a file the previous build cannot open. Naming one brush instead keeps the
+/// layout byte for byte and makes the number unambiguous. Draw is the one
+/// because every launch starts on it (`Brush::default`), so a file written by
+/// an older build, where the number was the live brush's, was nearly always
+/// written on Draw already. An older build reading a newer file loads the
+/// number into the brush it has just launched on, which is Draw, so it reads
+/// it correctly too. Every other brush's strength is not saved, exactly as
+/// before: the per-brush table in [`Brokkr::strengths`] lives for a session.
+const VIEW_STRENGTH_BRUSH: BrushKind = BrushKind::Draw;
+
 /// How strongly protection is tinted on the model when the tint is shown.
 ///
 /// Full, because the tint was measured to be readable rather than chosen to be
@@ -5187,6 +5210,30 @@ impl Brokkr {
         self.brush.strength = self.strengths[self.live_strength_slot()];
     }
 
+    /// The strength `kind` is set to right now, whether or not it is live.
+    ///
+    /// The live brush's own number is `self.brush.strength` and NOT its slot:
+    /// the slot is only brought up to date when the brush is put away (see
+    /// [`Brokkr::swap_strength`]), and the right-drag sizing gesture writes the
+    /// live value alone. Reading the slot of a live brush would hand back
+    /// whatever it was on when it was last chosen. While the mask is live the
+    /// brush is not, even though `self.brush.kind` still names it, which is
+    /// what comparing slots rather than kinds gets right.
+    fn strength_of(&self, kind: BrushKind) -> f32 {
+        let slot = Self::strength_slot(kind);
+        if slot == self.live_strength_slot() { self.brush.strength } else { self.strengths[slot] }
+    }
+
+    /// Set `kind`'s strength, live or put away. The writing half of
+    /// [`Brokkr::strength_of`], with the same reason for comparing slots.
+    fn set_strength_of(&mut self, kind: BrushKind, strength: f32) {
+        let slot = Self::strength_slot(kind);
+        self.strengths[slot] = strength;
+        if slot == self.live_strength_slot() {
+            self.brush.strength = strength;
+        }
+    }
+
     /// Where the pointer is, in the plane through `through` that faces the
     /// camera.
     ///
@@ -6672,7 +6719,8 @@ impl Brokkr {
             camera_pitch: self.camera.pitch,
             camera_roll: self.camera.roll,
             brush_radius: self.brush.radius,
-            brush_strength: self.brush.strength,
+            // Draw's, whatever is live. See `VIEW_STRENGTH_BRUSH`.
+            brush_strength: self.strength_of(VIEW_STRENGTH_BRUSH),
             mirror: MirrorAxis::ALL.map(|axis| self.symmetry.axis(axis)),
         }
     }
@@ -6803,7 +6851,12 @@ impl Brokkr {
         self.camera = camera;
         self.refresh_camera_lattice();
         self.brush.radius = view.brush_radius.clamp(MIN_RADIUS_MM, self.max_radius());
-        self.brush.strength = view.brush_strength.clamp(MIN_STRENGTH, MAX_STRENGTH);
+        // Into Draw's slot and nobody else's, whatever is live: the number is
+        // Draw's. See `VIEW_STRENGTH_BRUSH`.
+        self.set_strength_of(
+            VIEW_STRENGTH_BRUSH,
+            view.brush_strength.clamp(MIN_STRENGTH, MAX_STRENGTH),
+        );
         self.symmetry = MirrorAxis::ALL
             .into_iter()
             .zip(view.mirror)
@@ -12512,6 +12565,114 @@ mod tests {
         assert!((app.brush.strength - 0.15).abs() < 1.0e-6, "draw was overwritten");
         update(&mut app, Message::BrushKindChanged(BrushKind::Move));
         assert!((app.brush.strength - 0.5).abs() < 1.0e-6, "move forgot its setting");
+    }
+
+    /// A view saved on Clay must not hand Clay's number to Draw.
+    ///
+    /// A view carries one strength and no brush. It used to be the live
+    /// brush's, restored into whatever brush was live, so a file saved on Clay
+    /// at its 0.65 default and reopened on a fresh launch, which is on Draw,
+    /// left Draw at 0.65: more than four times its own default, and kept there
+    /// by the per-brush table from then on. The number is now Draw's on both
+    /// sides. See `VIEW_STRENGTH_BRUSH`.
+    #[test]
+    fn a_view_saved_on_clay_reopens_with_draw_at_its_own_strength() {
+        let mut saved_on = app();
+        update(&mut saved_on, Message::BrushKindChanged(BrushKind::Clay));
+        assert!((saved_on.brush.strength - BrushKind::Clay.default_strength()).abs() < 1.0e-6);
+        let view = saved_on.current_view();
+
+        // A fresh launch, which starts on Draw.
+        let mut reopened = app();
+        reopened.apply_view(&view);
+        assert!(
+            (reopened.brush.strength - BrushKind::Draw.default_strength()).abs() < 1.0e-6,
+            "Draw came back at {}, which is Clay's number",
+            reopened.brush.strength
+        );
+        update(&mut reopened, Message::BrushKindChanged(BrushKind::Clay));
+        assert!(
+            (reopened.brush.strength - BrushKind::Clay.default_strength()).abs() < 1.0e-6,
+            "Clay came back at {}",
+            reopened.brush.strength
+        );
+    }
+
+    /// The other direction, which is also what every file written before
+    /// Clay's default moved looks like: a view whose number is Draw's 0.15,
+    /// applied while Clay is live, must leave Clay where it is. Before, Clay
+    /// dropped to 0.15 and a pass laid about a quarter of what the default
+    /// promises.
+    #[test]
+    fn a_view_applied_while_clay_is_live_leaves_clay_alone_and_sets_draw() {
+        let mut app = app();
+        update(&mut app, Message::BrushKindChanged(BrushKind::Clay));
+        let mut view = app.current_view();
+        view.brush_strength = 0.3;
+        app.apply_view(&view);
+        assert!(
+            (app.brush.strength - BrushKind::Clay.default_strength()).abs() < 1.0e-6,
+            "the live Clay brush took the view's number: {}",
+            app.brush.strength
+        );
+        update(&mut app, Message::BrushKindChanged(BrushKind::Draw));
+        assert!(
+            (app.brush.strength - 0.3).abs() < 1.0e-6,
+            "Draw did not get the view's number: {}",
+            app.brush.strength
+        );
+    }
+
+    /// Draw's own strength still survives a reopen, which is the one thing the
+    /// view's strength was ever for, including when the number was last set by
+    /// the right-drag gesture that writes the live value and not the slot.
+    #[test]
+    fn draws_strength_survives_a_reopen_while_draw_is_live() {
+        let mut saved = app();
+        saved.brush.strength = 0.42;
+        let view = saved.current_view();
+        assert!((view.brush_strength - 0.42).abs() < 1.0e-6, "saved {}", view.brush_strength);
+
+        let mut reopened = app();
+        reopened.apply_view(&view);
+        assert!(
+            (reopened.brush.strength - 0.42).abs() < 1.0e-6,
+            "Draw reopened at {}",
+            reopened.brush.strength
+        );
+    }
+
+    /// The mask is live but `brush.kind` still says Draw. A view applied then
+    /// must neither write the brush's number into the mask's strength nor
+    /// save the mask's 1.0 as Draw's.
+    #[test]
+    fn a_view_applied_in_mask_mode_does_not_touch_the_mask_strength() {
+        let mut app = app();
+        update(&mut app, Message::ToolChanged(Tool::Mask));
+        let mask = app.brush.strength;
+        assert!((mask - MAX_MASK_STRENGTH).abs() < 1.0e-6, "mask arrived at {mask}");
+
+        let view = app.current_view();
+        assert!(
+            (view.brush_strength - BrushKind::Draw.default_strength()).abs() < 1.0e-6,
+            "the mask's strength was saved as the brush's: {}",
+            view.brush_strength
+        );
+
+        let mut changed = view;
+        changed.brush_strength = 0.3;
+        app.apply_view(&changed);
+        assert!(
+            (app.brush.strength - mask).abs() < 1.0e-6,
+            "the mask took the view's number: {}",
+            app.brush.strength
+        );
+        update(&mut app, Message::ToolChanged(Tool::Mask));
+        assert!(
+            (app.brush.strength - 0.3).abs() < 1.0e-6,
+            "Draw did not get the view's number: {}",
+            app.brush.strength
+        );
     }
 
     /// A Move drag must follow the pointer across the SCREEN, not crawl around

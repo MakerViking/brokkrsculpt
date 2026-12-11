@@ -44,6 +44,18 @@ One limit remains: with a wide brush on a curved surface, a pass of Clay still
 lays noticeably more than Draw at the same strength. It is far tamer than
 before, but not yet the same.
 
+**A saved strength now belongs to Draw.** A project file and each timeline key
+keep one brush strength. That used to be whichever brush was active, and
+opening the file or going to the key put the number into whichever brush was
+active then, even the mask. While Draw and Clay both started at 0.15 nobody
+could tell the two apart. With Clay at
+0.65 it would have left Draw four times too strong after opening a file saved
+on Clay, or Clay four times too weak after opening one saved on Draw. The
+saved number is now always Draw's, and opening a file or going to a key
+changes only Draw's strength, whatever brush is active. Other brushes' strengths
+are still not saved; they start at their defaults each launch, as before. Files
+stay the same layout, so older builds open them as they always have.
+
 **Pinch now gathers instead of spreading.** It had its direction backwards:
 stroking along a ridge made the ridge wider with every pass, and inverting it
 narrowed it. Pinch now gathers material toward the line you are stroking, so a

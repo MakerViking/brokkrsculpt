@@ -483,6 +483,13 @@ pub struct View {
     pub camera_pitch: f32,
     pub camera_roll: f32,
     pub brush_radius: f32,
+    /// The Draw brush's strength, whichever brush was live when it was taken.
+    ///
+    /// One number with no brush beside it, so it has to name one; brushes do
+    /// not share a scale (Clay's default is 0.65, Move's 1.0). Older builds
+    /// wrote the live brush's number here, which on a fresh launch is Draw's.
+    /// The application decides which brush it is, not this crate: see
+    /// `VIEW_STRENGTH_BRUSH` in `brokkr-app`.
     pub brush_strength: f32,
     /// Mirror planes, as three flags in `MirrorAxis::ALL` order.
     pub mirror: [bool; 3],
