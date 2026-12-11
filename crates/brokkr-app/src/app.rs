@@ -10654,13 +10654,17 @@ impl Brokkr {
             Message::WindowMinimise => {
                 return iced::window::latest().and_then(|id| iced::window::minimize(id, true));
             }
-            // Routed through CloseRequested rather than closing directly, so
-            // the unsaved-work prompt is the same one the compositor's close
-            // button used to reach.
+            // Not the title bar but the resize frame round the window, which
+            // the compositor is no longer drawing either; see `resize_frame`.
             Message::ResizeStarted(direction) => {
                 return iced::window::latest()
                     .and_then(move |id| iced::window::drag_resize(id, direction));
             }
+            // Routed through CloseRequested rather than closing directly, so
+            // the unsaved-work prompt is the same one Alt+F4 and the taskbar's
+            // close reach. (This comment sat above `ResizeStarted` from the
+            // day that arm was inserted between it and this one until
+            // 2026-12-11.)
             Message::WindowClose => {
                 return iced::window::latest()
                     .and_then(|id| Task::done(Message::CloseRequested(id)));
