@@ -6090,4 +6090,123 @@ mod tests {
             assert!(app.confirm.is_none(), "under {what} a clean document was asked about");
         }
     }
+
+    /// **The welcome screen's "Install build N and restart" asks about unsaved
+    /// work over the screen itself, and the question can be answered.**
+    ///
+    /// The second way the prompt can arrive while the welcome screen is up,
+    /// and unlike a request to close it comes from one of the screen's own
+    /// buttons. Every other button on the screen dismisses it first
+    /// (`dismisses_the_welcome`); this one does not, and should not, because
+    /// Cancel has to leave the offer where the user found it. So the restart
+    /// raises `guard(PendingAction::Restart)` with the screen still up, and
+    /// until 2026-12-11 that drew the prompt UNDER the screen, which ranked
+    /// first: raised, invisible, unanswerable, and the button appeared to do
+    /// nothing. It is the new order in `view` -- the prompt above every card,
+    /// this one included -- that makes it visible, and nothing else pinned
+    /// that for this button; the layering test above raises the prompt with
+    /// a close request only.
+    ///
+    /// So the screen's real tree is laid out and its button pressed, which
+    /// has to publish the install; the message that press resolves to is
+    /// sent, since its `window::latest` cannot run without a window; and the
+    /// window's tree is then laid out again, where "Unsaved changes" has to
+    /// be drawn once, saying what it is about, with Cancel pressable. The
+    /// screen's own button must not be drawn beside it. Cancelled, by its
+    /// button and again by Escape, the screen is back, the work is still
+    /// unsaved and no install was started.
+    ///
+    /// Checked against the old order by putting the welcome screen back
+    /// above the prompt in `view`: "Unsaved changes" is then drawn 0 times.
+    #[test]
+    fn the_welcome_screens_install_and_restart_asks_over_the_screen_and_can_be_cancelled() {
+        use crate::app::PendingAction;
+
+        const INSTALL: &str = "Install build 1044 and restart";
+        // Tall enough that the whole of the screen's foot is in view, as in
+        // `a_build_on_offer_takes_nothing_from_close`, so the press reaches
+        // the button and not a scrollable around it.
+        let window = Size::new(1024.0, 1600.0);
+
+        for answer_by_escape in [false, true] {
+            let mut app = app();
+            app.welcome = true;
+            app.offer = Some(crate::update::Offer {
+                build: 1044,
+                running: 1043,
+                known_bad: false,
+                requires_reinstall: false,
+                payload: None,
+                seq: 1,
+                key_epoch: 0,
+            });
+            app.downloaded_update = Some(std::path::PathBuf::from("/tmp/does-not-matter"));
+            app.unsaved = true;
+
+            let mut view = app.view();
+            let (_, found) = laid_out(&mut view, window);
+            let install = centre(found.text(INSTALL));
+            let replies = sent(&mut view, window, &[(PRESS, install), (RELEASE, install)]);
+            let pressed = replies
+                .iter()
+                .flat_map(|(published, _)| published)
+                .any(|m| matches!(m, Message::UpdateInstallPressed));
+            assert!(
+                pressed,
+                "the screen's install button did not publish the install: {replies:?}"
+            );
+            drop(view);
+
+            let id = iced::window::Id::unique();
+            update(&mut app, Message::UpdateInstallPressed);
+            update(&mut app, Message::UpdateInstallRequested(id));
+            assert_eq!(app.confirm, Some(PendingAction::Restart(id)), "no prompt was raised");
+            assert!(app.welcome, "the install dismissed the welcome screen it was pressed on");
+            assert!(!app.installing_update, "the install started before the user had answered");
+
+            let mut view = app.view();
+            let (_, found) = laid_out(&mut view, window);
+            found.text("Unsaved changes");
+            assert!(
+                found
+                    .texts
+                    .iter()
+                    .any(|(text, _)| text.starts_with("Restarting into the new build")),
+                "the prompt does not say it is about the restart: {:?}",
+                found.texts
+            );
+            assert!(
+                !found.texts.iter().any(|(text, _)| text == INSTALL),
+                "the welcome screen is drawn with the prompt up, so the prompt is not the card on top"
+            );
+            let cancel = centre(found.text("Cancel"));
+            let replies = sent(&mut view, window, &[(PRESS, cancel), (RELEASE, cancel)]);
+            let answered = replies
+                .iter()
+                .flat_map(|(published, _)| published)
+                .any(|m| matches!(m, Message::ConfirmAnswered(ConfirmChoice::Cancel)));
+            assert!(answered, "a press on Cancel did not reach it: {replies:?}");
+            drop(view);
+
+            let how = if answer_by_escape { "Escape" } else { "Cancel" };
+            if answer_by_escape {
+                let escape = iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape);
+                update(
+                    &mut app,
+                    Message::KeyPressed {
+                        key: escape.clone(),
+                        modified_key: escape,
+                        modifiers: iced::keyboard::Modifiers::empty(),
+                    },
+                );
+            } else {
+                update(&mut app, Message::ConfirmAnswered(ConfirmChoice::Cancel));
+            }
+            assert!(app.confirm.is_none(), "{how} did not cancel the prompt");
+            assert!(app.welcome, "{how} took the welcome screen away with the prompt");
+            assert!(app.unsaved, "{how} lost the work it was asking about");
+            assert!(!app.installing_update, "{how} started the install");
+            assert!(app.downloaded_update.is_some(), "{how} threw the downloaded build away");
+        }
+    }
 }
