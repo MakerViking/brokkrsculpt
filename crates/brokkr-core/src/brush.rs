@@ -28,9 +28,12 @@
 //! along its own normal, and is the natural operation on a distance field.
 //! Draw, pinch and move instead resample the field from a shifted position:
 //! draw reads from behind along the stroke normal, which slides the patch
-//! outward, pinch reads from slightly nearer the brush axis, which squeezes a
-//! ridge into a crease, and move reads from behind along the drag, which pulls
-//! the patch after the pointer.
+//! outward, pinch reads from slightly further from the stroke's line, across
+//! it and along the surface, which gathers material toward the line and
+//! squeezes a ridge running along it narrower, and move reads from behind along
+//! the drag, which pulls the patch after the pointer. In every one of them the
+//! read goes the OPPOSITE way to the material: `new(p) = old(p + d)` moves the
+//! surface by `-d`.
 //!
 //! Move is the odd one out in a second way: it is the only brush whose unit of
 //! work is a whole gesture rather than a stamp. See [`MoveStroke`].
@@ -116,9 +119,12 @@ const MAX_STAMP_VOXELS: f32 = 1.0;
 /// voxel across should not shove the surface a whole voxel per stamp.
 const STAMP_FRACTION_OF_RADIUS: f32 = 0.25;
 
-/// How far pinch drags the field toward the brush axis per stamp, in voxels.
+/// Most pinch gathers material toward the stroke's line per stamp, in voxels,
+/// at full weight. A point closer to the line than this moves less, in
+/// proportion, so nothing is ever carried across it.
 ///
-/// Kept under one voxel so the warped read stays inside the snapshot's padding.
+/// Kept under one voxel so the warped read stays inside the snapshot's padding,
+/// which [`Brush::read_reach`] sizes from this.
 const PINCH_PULL_VOXELS: f32 = 0.85;
 
 /// Fraction of the fold threshold a whole Move gesture is allowed to use.
@@ -308,8 +314,9 @@ pub enum BrushKind {
     Smooth,
     /// Offset the whole level set, moving every point along its own normal.
     Inflate,
-    /// Squeeze the surface toward the brush axis, sharpening ridges into
-    /// creases.
+    /// Gather the surface toward the stroke's line, narrowing a ridge drawn
+    /// along and sharpening a crease. Inverted, it spreads them. Before the
+    /// stroke has a direction, the first stamp gathers toward its centre.
     Pinch,
     /// Blend toward the tangent plane under the cursor.
     Flatten,
@@ -1171,6 +1178,8 @@ impl Brush {
     fn read_reach(&self, voxel_size: f32, gain: f32, displacement: f32) -> f32 {
         let voxels = match self.kind {
             BrushKind::Draw => gain * displacement,
+            // Its step is `weight` times the lesser of the pull and the
+            // distance to the line, so never past this either way round.
             BrushKind::Pinch => gain * PINCH_PULL_VOXELS,
             BrushKind::Move
             | BrushKind::Clay
@@ -1331,6 +1340,13 @@ impl Brush {
         let centre = stamp.centre;
         let stroke_normal = stamp.normal;
         let direction = stamp.direction;
+        // The direction of travel laid flat on the surface, for pinch to
+        // gather toward the stroke's LINE rather than its centre point. `None`
+        // when the stroke has not moved yet, or is travelling straight into
+        // the surface, and pinch then gathers toward the point. Once per stamp.
+        let along_stroke = (stamp.tangent - stroke_normal * stamp.tangent.dot(stroke_normal))
+            .try_normalize()
+            .filter(|_| kind == BrushKind::Pinch);
 
         // Which of that box can actually change. Without this a large brush
         // pays for its whole bounding cube: the corners the ball never reaches,
@@ -1470,9 +1486,14 @@ impl Brush {
                     }
 
                     BrushKind::Pinch => {
-                        // Read the field from slightly closer to the brush axis,
-                        // which drags the surface sideways and squeezes whatever
-                        // ridge runs through the brush into a crease.
+                        // Gather material toward the stroke's line, which
+                        // squeezes a ridge running along the stroke narrower and
+                        // sharpens a crease. Done by reading the field from
+                        // slightly FURTHER from the line: a warp
+                        // `new(p) = old(p + d)` moves the surface by `-d`, so the
+                        // read goes the opposite way to the material. It once
+                        // read from nearer the axis, which pushed every flank
+                        // outward and widened the ridge it was meant to narrow.
                         //
                         // The obvious alternative, an unsharp mask on the values,
                         // looks the same for one stamp and then compounds: it is a
@@ -1482,17 +1503,32 @@ impl Brush {
                         let to_centre = centre - position;
                         // Along the surface only. Pulling along the normal as well
                         // would make pinch quietly double as inflate.
-                        let lateral = to_centre - stroke_normal * to_centre.dot(stroke_normal);
-                        let Some(direction_to_axis) = lateral.try_normalize() else {
+                        let mut to_line = to_centre - stroke_normal * to_centre.dot(stroke_normal);
+                        // And across the stroke only. Pulling toward each stamp's
+                        // centre POINT gathers along the stroke as well, toward a
+                        // different point every stamp, and that half cancels
+                        // itself out over a stroke while the other half is all
+                        // that narrows anything.
+                        if let Some(along) = along_stroke {
+                            to_line -= along * to_line.dot(along);
+                        }
+                        let distance = to_line.length();
+                        if distance <= 0.0 {
                             return value;
+                        }
+                        // A step never longer than the distance to the line, so
+                        // nothing is carried across it: material that crossed
+                        // would fold through the axis. Scaling the whole
+                        // capped step by `weight`, rather than capping
+                        // `weight * pull`, keeps the warp invertible right up to
+                        // the line instead of collapsing a strip onto it.
+                        let reach = (PINCH_PULL_VOXELS * voxel_size / distance).min(1.0);
+                        let step = to_line * (weight * reach);
+                        let read = match direction {
+                            BrushDirection::Add => position - step,
+                            BrushDirection::Subtract => position + step,
                         };
-                        let spread = match direction {
-                            BrushDirection::Add => 1.0,
-                            BrushDirection::Subtract => -1.0,
-                        };
-                        let pull =
-                            direction_to_axis * (weight * PINCH_PULL_VOXELS * voxel_size * spread);
-                        region.sample((position + pull) / voxel_size)
+                        region.sample(read / voxel_size)
                     }
 
                     // **The mask is applied to the RESULT, not to the lerp
@@ -2471,15 +2507,24 @@ mod tests {
 
     #[test]
     fn pinch_is_the_opposite_of_smooth() {
-        // Smooth pulls the surface toward its local average and pinch squeezes
-        // it toward the brush axis. They should not move a probe beside the
-        // stroke the same way, which is what a sign error would look like.
+        // Smooth relaxes a dome toward its local average, which flattens it;
+        // pinch gathers the surface toward the brush, which sharpens it. So
+        // they move the SAG -- how far the surface beside the stamp sits below
+        // the surface under it -- in opposite directions.
+        //
+        // This used to compare a single probe beside the stamp, and on a convex
+        // surface that cannot tell the two apart: smooth lowers the flank by
+        // shrinking the dome, and a correct gather lowers it too, by pulling in
+        // material from further down the slope. The probe test passed only
+        // while pinch read from nearer the axis, which was the bug that made it
+        // widen ridges, and it failed the moment that was fixed.
         let mut volume = sphere();
         let (point, normal) = surface(&volume);
         let mut scratch = BrushScratch::new();
 
         let probe = point + Vec3::new(0.0, 2.0, 0.0);
-        let base = volume.sample_world(probe);
+        let sag = |volume: &Volume| volume.sample_world(probe) - volume.sample_world(point);
+        let base = sag(&volume);
 
         let mut smoothed = sphere();
         brush(BrushKind::Smooth).apply(
@@ -2487,21 +2532,17 @@ mod tests {
             &Stamp::new(point, normal, BrushDirection::Add),
             &mut scratch,
         );
-        let after_smooth = smoothed.sample_world(probe);
+        let after_smooth = sag(&smoothed);
 
         brush(BrushKind::Pinch).apply(
             &mut volume,
             &Stamp::new(point, normal, BrushDirection::Add),
             &mut scratch,
         );
-        let after_pinch = volume.sample_world(probe);
+        let after_pinch = sag(&volume);
 
-        // Smooth pulls toward the local average, pinch pushes away from it.
-        assert!(
-            (after_smooth - base).signum() != (after_pinch - base).signum()
-                || (after_smooth - base).abs() < 1.0e-7,
-            "smooth moved to {after_smooth} and pinch to {after_pinch} from {base}, same direction"
-        );
+        assert!(after_smooth < base, "smooth did not flatten the dome: {base} then {after_smooth}");
+        assert!(after_pinch > base, "pinch did not sharpen the dome: {base} then {after_pinch}");
     }
 
     #[test]
@@ -5602,8 +5643,9 @@ mod mask_tests {
 /// Whole strokes, laid down the way the app lays them: a pointer event finds
 /// the surface under it, the stroke walker spaces stamps along the way, and
 /// each stamp takes its normal from the field where it lands. One stamp at a
-/// time cannot show the fault these exist for, Clay climbing its own work,
-/// because it only appears once a stamp reads what the stamp before it wrote.
+/// time cannot show either of the faults these exist for -- Clay climbing its
+/// own work, and Pinch moving a ridge's flanks the wrong way -- because both
+/// only appear once a stamp reads what the stamp before it wrote.
 #[cfg(test)]
 mod stroke_tests {
     use super::*;
@@ -5768,5 +5810,208 @@ mod stroke_tests {
                 "half the {what} gave {fraction} of a full stamp's rise ({rise} of {full} mm)"
             );
         }
+    }
+
+    /// Ridges 1 mm tall on a flat floor at `y = 0`, each exactly 1 mm wide at
+    /// half its height: a cylinder of radius 0.5 mm lying on the floor along
+    /// `(point, direction)`, unioned with it. `direction` lies in XZ.
+    fn ridges(axes: &[(Vec3, Vec3)]) -> Volume {
+        let mut volume = Volume::new(VOXEL);
+        let (lo, hi) =
+            volume.voxel_bounds(Vec3::new(-10.0, -2.0, -10.0), Vec3::new(10.0, 4.0, 10.0));
+        volume.edit_voxels(lo, hi, |_, position, _| {
+            let mut field = position.y;
+            for (point, direction) in axes {
+                let off = position - *point;
+                let across = off - *direction * off.dot(*direction);
+                let tube = (across - Vec3::Y * 0.5).length() - 0.5;
+                field = field.min(tube);
+            }
+            (field / VOXEL).clamp(INSIDE, OUTSIDE)
+        });
+        volume
+    }
+
+    /// The one ridge most of these tests use, along Z through the origin.
+    fn ridge() -> Volume {
+        ridges(&[(Vec3::ZERO, Vec3::Z)])
+    }
+
+    /// Width at `y = 0.5`, a ridge's starting half height, measured along
+    /// `across` through the floor point `at`, in millimetres.
+    fn width_across(volume: &Volume, at: Vec3, across: Vec3) -> f32 {
+        let sample = |s: f32| volume.sample_world(at + across * s + Vec3::Y * 0.5);
+        let step = 0.01;
+        let crossing = |from: f32, toward: f32| {
+            let mut s = from;
+            loop {
+                let next = s + step * toward;
+                let (a, b) = (sample(s), sample(next));
+                if a > 0.0 && b <= 0.0 {
+                    return s + (next - s) * a / (a - b);
+                }
+                s = next;
+                assert!(s.abs() <= from.abs(), "no crossing found from {from}");
+            }
+        };
+        crossing(2.5, -1.0) - crossing(-2.5, 1.0)
+    }
+
+    /// Width of [`ridge`] at `z = 0`.
+    fn width(volume: &Volume) -> f32 {
+        width_across(volume, Vec3::ZERO, Vec3::X)
+    }
+
+    /// Height of the ridge's top at `z = 0`, in millimetres.
+    fn top(volume: &Volume) -> f32 {
+        raycast(volume, Vec3::new(0.0, 5.0, 0.0), -Vec3::Y, 20.0)
+            .expect("missed the ridge")
+            .position
+            .y
+    }
+
+    /// One pass of `brush` along the ridge, from `z = -5` to `z = 5`.
+    fn pass_along_ridge(volume: &mut Volume, brush: &Brush, direction: BrushDirection) {
+        pass(volume, brush, direction, Symmetry::OFF, 34, |t| {
+            (Vec3::new(0.0, 5.0, -5.0 + 10.0 * t), -Vec3::Y)
+        });
+    }
+
+    /// Pinch gathers material toward the stroke's line, so a ridge stroked
+    /// along its length gets narrower and keeps its height.
+    ///
+    /// Measured before the fix, on this ridge at Pinch's default strength: 1.00
+    /// mm wide, then 1.12, 1.25, 1.37 and 1.50 mm after one to four passes. It
+    /// read the field from nearer the axis, and a warp `new(p) = old(p + d)`
+    /// moves the surface by `-d`, so every flank moved outward.
+    #[test]
+    fn pinch_narrows_a_ridge_lying_along_the_stroke_and_keeps_its_height() {
+        let mut volume = ridge();
+        let brush = Brush {
+            kind: BrushKind::Pinch,
+            radius: 3.0,
+            strength: BrushKind::Pinch.default_strength(),
+            ..Brush::default()
+        };
+        let (width_before, top_before) = (width(&volume), top(&volume));
+        let mut widths = Vec::new();
+        for _ in 0..4 {
+            pass_along_ridge(&mut volume, &brush, BrushDirection::Add);
+            widths.push(width(&volume));
+        }
+        for pair in widths.windows(2) {
+            assert!(pair[1] < pair[0], "a pass of pinch widened the ridge: {widths:?}");
+        }
+        let fraction = widths[widths.len() - 1] / width_before;
+        assert!(
+            fraction <= 0.8,
+            "four passes of pinch left the ridge at {fraction} of its {width_before} mm \
+             width: {widths:?}"
+        );
+        let top_after = top(&volume);
+        assert!(
+            (top_after - top_before).abs() <= 0.05,
+            "pinch moved the ridge's top from {top_before} mm to {top_after} mm"
+        );
+    }
+
+    /// The inverted stroke is the opposite: it spreads the ridge.
+    #[test]
+    fn inverted_pinch_spreads_a_ridge() {
+        let mut volume = ridge();
+        let brush = Brush {
+            kind: BrushKind::Pinch,
+            radius: 3.0,
+            strength: BrushKind::Pinch.default_strength(),
+            ..Brush::default()
+        };
+        let before = width(&volume);
+        for _ in 0..4 {
+            pass_along_ridge(&mut volume, &brush, BrushDirection::Subtract);
+        }
+        let fraction = width(&volume) / before;
+        assert!(fraction >= 1.2, "four inverted passes left the ridge at {fraction} of its width");
+    }
+
+    /// No point is carried across the stroke's line, whichever way round the
+    /// stroke is. A wall standing exactly on the line, solid on `+x` and
+    /// empty on `-x`, has to stay where it is with the field still falling
+    /// steadily across it: a step toward the line longer than the distance to
+    /// it reads from the far side, which folds material through the axis.
+    ///
+    /// The line sits between voxels on purpose. Every voxel is either on a
+    /// line through voxel centres or a whole voxel from it, so a step under a
+    /// voxel cannot overshoot one, and the old pull, which did overshoot, passed
+    /// this with the line at 0. Measured before the fix with the line 0.1 mm
+    /// off the lattice: the wall moved 0.2 mm across it, from 0.1 to -0.1.
+    #[test]
+    fn pinch_never_carries_material_across_the_stroke_line() {
+        let line = 0.1;
+        for direction in [BrushDirection::Add, BrushDirection::Subtract] {
+            let mut volume = Volume::new(VOXEL);
+            let (lo, hi) =
+                volume.voxel_bounds(Vec3::new(-6.0, -6.0, -6.0), Vec3::new(6.0, 6.0, 6.0));
+            volume.edit_voxels(lo, hi, |_, position, _| {
+                ((line - position.x) / VOXEL).clamp(INSIDE, OUTSIDE)
+            });
+            let brush =
+                Brush { kind: BrushKind::Pinch, radius: 3.0, strength: 0.5, ..Brush::default() };
+            // Up the wall's face, travelling along Z: the line is parallel to
+            // the Z axis, through `x = line`.
+            let stamp =
+                Stamp::new(Vec3::new(line, 0.0, 0.0), Vec3::Y, direction).with_tangent(Vec3::Z);
+            let mut scratch = BrushScratch::new();
+            for _ in 0..4 {
+                brush.apply(&mut volume, &stamp, &mut scratch);
+            }
+            let xs: Vec<f32> = (-40..=40).map(|step| step as f32 * 0.02).collect();
+            let across: Vec<f32> =
+                xs.iter().map(|x| volume.sample_world(Vec3::new(*x, 0.0, 0.0))).collect();
+            for pair in across.windows(2) {
+                assert!(
+                    pair[1] <= pair[0] + 1.0e-5,
+                    "{direction:?} pinch folded the field across its line: {across:?}"
+                );
+            }
+            let index = across.windows(2).position(|pair| pair[0] > 0.0 && pair[1] <= 0.0);
+            let index = index.expect("the wall vanished");
+            let (a, b) = (across[index], across[index + 1]);
+            let wall = xs[index] + (xs[index + 1] - xs[index]) * a / (a - b);
+            assert!(
+                (wall - line).abs() <= 0.02,
+                "{direction:?} pinch moved the wall standing on its line from {line} to {wall} mm"
+            );
+        }
+    }
+
+    /// A mirrored stroke pinches the mirrored ridge as hard as the original.
+    ///
+    /// The ridges run diagonally, so the twin's direction of travel is not the
+    /// original's: a twin that kept the original tangent would gather toward a
+    /// line square to its ridge, which runs along it and narrows nothing.
+    #[test]
+    fn a_mirrored_pinch_narrows_the_mirrored_ridge_as_much() {
+        let along = Vec3::new(1.0, 0.0, 1.0).normalize();
+        let mirrored = Vec3::new(-1.0, 0.0, 1.0).normalize();
+        let (here, there) = (Vec3::new(4.0, 0.0, 0.0), Vec3::new(-4.0, 0.0, 0.0));
+        let mut volume = ridges(&[(here, along), (there, mirrored)]);
+        let brush = Brush {
+            kind: BrushKind::Pinch,
+            radius: 3.0,
+            strength: BrushKind::Pinch.default_strength(),
+            ..Brush::default()
+        };
+        for _ in 0..4 {
+            pass(&mut volume, &brush, BrushDirection::Add, Symmetry::X, 20, |t| {
+                (here + along * (5.0 * t - 2.5) + Vec3::Y * 5.0, -Vec3::Y)
+            });
+        }
+        let original = width_across(&volume, here, mirrored);
+        let twin = width_across(&volume, there, along);
+        assert!(original <= 0.9, "the stroked ridge did not narrow: {original} mm");
+        assert!(
+            (twin / original - 1.0).abs() <= 0.02,
+            "the mirrored ridge is {twin} mm wide and the stroked one {original} mm"
+        );
     }
 }
