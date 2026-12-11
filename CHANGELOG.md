@@ -232,6 +232,13 @@ real hardware.
 
 ### Changed
 
+- **What a dialog asks you to decide on is easier to read.** What deleting,
+  merging or splitting a body will cost, why an imported model is thought to
+  be lying down, and what a bug report will send and where were all in the
+  faintest grey the application has, which is fainter than a line of text
+  should be. They are now in the brighter grey the unsaved-changes prompt
+  already used. Hints, the shortcut list and the status line are unchanged.
+
 - **Bug reports now say how the display is set up:** the interface scale, the
   system's display scaling and the window size. The report that asked for
   larger text carried none of them, so nobody could tell how small the text

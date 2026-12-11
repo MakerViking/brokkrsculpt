@@ -66,6 +66,17 @@ pub const TEXT: Color = rgb(0xe6, 0xe8, 0xec);
 /// `--text-dim`, secondary and labels.
 pub const TEXT_DIM: Color = rgb(0x9a, 0xa3, 0xaf);
 /// `--text-mute`, tertiary and hints.
+///
+/// **Never a sentence somebody has to read to decide something.** It is under
+/// the 4.5:1 a line of text needs on every surface in this file: 3.67:1 on
+/// [`PANEL`] and 3.41:1 on [`PANEL_2`], where the cards are. And nearly all the
+/// text in this application is 10 or 11 px, where it reads fainter still (see
+/// the note on typography below). So what a delete, merge or split will cost,
+/// what an imported model's orientation was guessed from, and what a bug
+/// report will send and to whom are all [`TEXT_DIM`], at 6.46:1 on a card.
+///
+/// The value is SindriCAD's and both applications share it, which is why the
+/// fix for faint text was in where this is used, and not in what it is.
 pub const TEXT_MUTE: Color = rgb(0x6b, 0x72, 0x80);
 
 // Accent and status.
