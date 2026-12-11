@@ -41,6 +41,8 @@ mod icon;
 // instead, which is separate work rather than a port of this.
 #[cfg(target_os = "linux")]
 mod input_watch;
+#[allow(dead_code)] // STAGE-1: remove this allow once the application consumes the module
+mod interface;
 mod logo;
 mod message;
 mod navcube;
