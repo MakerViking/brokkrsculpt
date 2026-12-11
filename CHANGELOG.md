@@ -115,7 +115,8 @@ real hardware.
 
 - **A long file name can no longer push minimise, maximise and close off the
   title bar.** The name is cut short instead, and a long status message stops
-  at two lines.
+  at two lines. The bar is the same height whichever it shows, so the viewport
+  under it no longer moves when a long message arrives.
 
 - **Resizing the window no longer cuts a move in two or commits a half-typed
   name.** With the move gizmo up, a resize closed the move as its own undo

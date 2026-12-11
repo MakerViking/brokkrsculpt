@@ -353,13 +353,18 @@ impl Brokkr {
     }
 
     fn header(&self) -> Element<'_, Message> {
+        // The side of the mark, which is the tallest thing in the bar that
+        // does not wrap. Named because the bar's padding is worked out from
+        // it further down, and the two must not come apart.
+        const MARK: f32 = 24.0;
+
         // The wordmark, as ONE text run rather than two widgets side by side.
         // Two `text`s in a row cannot sit flush: a row's spacing applies
         // between them, and setting it to zero leaves the glyphs kerned as two
         // separate runs anyway. `rich_text` colours spans inside a single run,
         // which is what makes it read as BrokkrSCULPT and not Brokkr SCULPT.
         let wordmark = row![
-            crate::logo::mark(24.0),
+            crate::logo::mark(MARK),
             rich_text::<(), Message, _, _>([
                 span("Brokkr").color(theme::TEXT),
                 span("SCULPT").color(theme::ACCENT),
@@ -493,6 +498,21 @@ impl Brokkr {
         // parts need, and a name on one line is drawn past the box it was
         // given rather than squeezed into it. The spacing is the same token
         // inside the group and out, so nothing moves while everything fits.
+        //
+        // **The row is always as tall as two lines of status, and the padding
+        // round it gives up the difference.** A row is as tall as its tallest
+        // child. That was the mark until the status wrapped, and two lines of
+        // a caption are 26 pixels to the mark's 24, so the bar was two pixels
+        // taller for as long as a long sentence stood in it and the tool
+        // strip, the viewport and the panel were two pixels lower. At 100% in
+        // a wide window few sentences wrap. At 200% on a 1280x720 screen the
+        // layout is 640 wide and most do: arming the gizmo there moved the
+        // bar's lower edge by six device pixels and resized the viewport with
+        // it. So the row has the 26 outright, whatever the status says, and
+        // the padding above and below is the one pixel less that keeps the bar
+        // at 36. Everything in the row is centred in it, which puts the mark,
+        // the menus, the controls and one line of status exactly where six of
+        // padding round a 24 pixel row put them.
         let bar = row![
             container(left).width(Length::Fill).clip(true),
             control(icon::IconName::Minimise, theme::window_control, Message::WindowMinimise),
@@ -504,7 +524,9 @@ impl Brokkr {
             control(icon::IconName::Close, theme::window_control_close, Message::WindowClose),
         ]
         .spacing(theme::S4)
+        .height(Length::Fixed(status_lines))
         .align_y(Alignment::Center);
+        let above_and_below = theme::S2 - (status_lines - MARK) / 2.0;
 
         container(
             // Dragging the bar moves the window, and a double click maximises
@@ -515,7 +537,12 @@ impl Brokkr {
                 .on_press(Message::TitleBarDragged)
                 .on_double_click(Message::TitleBarDoubleClicked),
         )
-        .padding(Padding { top: theme::S2, bottom: theme::S2, left: theme::S4, right: theme::S3 })
+        .padding(Padding {
+            top: above_and_below,
+            bottom: above_and_below,
+            left: theme::S4,
+            right: theme::S3,
+        })
         .width(Length::Fill)
         .style(theme::panel)
         .into()
@@ -4606,27 +4633,100 @@ mod tests {
             );
         }
 
-        // And the status, which wraps: two lines of it and the bar's padding
-        // is as tall as the bar may get, however much there is to say.
+        // And the status, which wraps: however much there is to say, it moves
+        // no control and the bar is no taller for it.
         //
-        // At 1024 the bar has to be exactly that tall, because there the
-        // status has room to wrap and so has something to be cut off. At 512,
-        // beside this name, it has no width at all -- see `header` for why
-        // that is left -- and the bound holds without the cap doing anything.
+        // At 1024 the status has room to wrap and so has something to be cut
+        // off. At 512, beside this name, it has no width at all -- see
+        // `header` for why that is left -- and the bar is the same height
+        // there without the cap doing anything. That the status does come to
+        // its two lines, and what they are fitted into, is the next test's.
         app.status = "could not relaunch after the update, and here is why at length. ".repeat(40);
-        let capped = 2.0 * theme::S2 + 2.0 * line(theme::CAPTION_SIZE);
         for width in [1024.0, 512.0] {
             let (long, height) = controls(&app, width);
             assert_eq!(long, expected, "a long status moved or squeezed a control at {width}");
             assert!(
-                height <= capped + 0.01,
-                "a long status made the bar {height} tall at {width} wide"
+                close_to(height, plain_height),
+                "a long status made the bar {height} tall at {width} wide, not {plain_height}"
             );
         }
-        let (_, height) = controls(&app, 1024.0);
+    }
+
+    /// **A status that wraps leaves the bar the height it was**, and so leaves
+    /// everything under the bar where it was.
+    ///
+    /// The bar took its height from its tallest child. That is the mark, at
+    /// 24 pixels, until the status wraps, and two lines of a caption are 26.
+    /// So the bar was two pixels taller for as long as a sentence too long for
+    /// one line stood in it, and the tool strip, the viewport and the panel
+    /// were all two pixels lower. In a wide window at 100% few sentences are
+    /// that long. At 200% on a 1280x720 screen the layout is 640 wide and
+    /// most of them are: arming the gizmo there put the bar's lower edge six
+    /// device pixels below where the sentence before had left it, and resized
+    /// the viewport by as much.
+    ///
+    /// The first numbers are what the bar has always been with one line in
+    /// it, written out from its tokens as the test above writes its own: six
+    /// of padding above and below a 24 pixel mark, and a control of 14 with
+    /// four either side, centred in that. They are here so that holding the
+    /// bar still for two lines cannot be done by moving it for one.
+    #[test]
+    fn a_status_that_wraps_leaves_the_title_bar_the_height_it_was() {
+        /// The header's height, where Close is in it from top to bottom, and
+        /// the box the status was given.
+        fn bar(app: &Brokkr, width: f32) -> (f32, (f32, f32), Rectangle) {
+            let mut header = app.header();
+            let (node, found) = laid_out(&mut header, Size::new(width, 768.0));
+            let close = Layout::new(&node).child(0).child(3).bounds();
+            (node.size().height, (close.y, close.height), found.text(&app.status))
+        }
+
+        let mut app = app();
+        app.status = "ready".to_string();
+        let (plain, close, one_line) = bar(&app, 1024.0);
+        assert_eq!(plain, 36.0, "the bar is not the height it has always been");
+        assert_eq!(close, (7.0, 22.0), "Close is not where the bar's tokens put it");
         assert!(
-            close_to(height, capped),
-            "the status did not come to two lines at 1024 wide, so nothing was capped: {height}"
+            close_to(one_line.height, line(theme::CAPTION_SIZE)),
+            "the fixture's short status is not one line: {one_line:?}"
+        );
+        // One line of a caption is 13, centred on the same line as the mark.
+        assert!(
+            close_to(one_line.y, 11.5),
+            "one line of status is not where it has always been: {one_line:?}"
+        );
+        // The group the mark is in: the mark is its tallest child while the
+        // status is one line, so its box is the mark's from top to bottom.
+        {
+            let mut header = app.header();
+            let (node, _) = laid_out(&mut header, Size::new(1024.0, 768.0));
+            let group = Layout::new(&node).child(0).child(0).bounds();
+            assert_eq!(
+                (group.y, group.height),
+                (6.0, 24.0),
+                "the mark is not where it has always been"
+            );
+        }
+
+        // 683 is the window the scale was bounded against, and 640 the one
+        // this was seen in.
+        app.status = "could not relaunch after the update, and here is why at length. ".repeat(40);
+        for width in [1024.0, 683.0, 640.0] {
+            let (height, moved, _) = bar(&app, width);
+            assert!(
+                close_to(height, plain),
+                "a status that wraps made the bar {height} tall at {width} wide, not {plain}"
+            );
+            assert_eq!(moved, close, "a status that wraps moved Close at {width} wide");
+        }
+
+        // And it did wrap, to the two lines it is allowed and both of them
+        // whole. At 1024 it has the width to, on any machine's fonts.
+        let (_, _, wrapped) = bar(&app, 1024.0);
+        assert!(
+            close_to(wrapped.height, 2.0 * one_line.height),
+            "the status was not given two whole lines at 1024 wide, so nothing here wrapped: \
+             {wrapped:?}"
         );
     }
 
