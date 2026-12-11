@@ -9,9 +9,21 @@
 //! look should not. Every widget is built from the values here. Do not
 //! hand tune a colour at a call site: change the token.
 
-// The full SindriCAD token set is mirrored here on purpose, so a new widget
-// reaches for an existing token instead of inventing a colour. Tokens with no
-// consumer yet are not dead code, they are the palette.
+// SindriCAD's tokens are mirrored here on purpose, so a new widget reaches for
+// an existing token instead of inventing a colour. Tokens with no consumer yet
+// are not dead code, they are the palette.
+//
+// **Not the full set, and not all of it identical.** This used to say the full
+// set was here, and it never was. SindriCAD's `--panel-lo`, `--line-hover`,
+// `--swatch-line`, `--accent-tint-2`, `--accent-glow`, `--ok-text`,
+// `--ok-strong`, `--ok-line`, `--flag-conflict`, `--danger-action`,
+// `--danger-action-hot` and `--r-pill` have no counterpart below, and neither
+// do its shadows, its motion timings or its font stacks. One value differs:
+// [`ERROR_TINT`] is 0.22 alpha where `--error-tint` is 0.14. Every other colour
+// that names a SindriCAD token matches it byte for byte; the mask and axis
+// colours name none, and are this application's own. A token that is wanted
+// and is not here is one to copy across from `src/styles.css`, not one to
+// invent.
 #![allow(dead_code)]
 
 use iced::{Color, Font, Padding};
@@ -76,6 +88,10 @@ pub const ERROR: Color = rgb(0xff, 0x5c, 0x5c);
 /// A wash rather than a fill, because the icon on top of it is drawn at a fixed
 /// colour and cannot lighten to stay legible the way text does — see
 /// `icon.rs`'s header.
+///
+/// **Not SindriCAD's value.** Its `--error-tint` is 0.14 alpha; this has been
+/// 0.22 since it was introduced, and nothing records why. It is the one colour
+/// in this file that differs from its namesake.
 pub const ERROR_TINT: Color = rgba(0xff, 0x5c, 0x5c, 0.22);
 
 /// The mask's cool blue: the brush ring while protection is being painted, and
@@ -184,8 +200,20 @@ pub const S5: f32 = 16.0;
 pub const S6: f32 = 20.0;
 
 // Typography. SindriCAD sets Inter at 13px with a 10px uppercase caption. Inter
-// is not bundled, so the request falls back to whatever the system provides,
-// which is the same thing the web build does.
+// is not bundled, so the request falls back to whatever the system provides:
+// Segoe UI on a Windows machine without Inter, and Noto Sans on this Linux one.
+//
+// **That is the face the web build gets, and it is not drawn the way the web
+// build draws it.** This used to end at "the same thing the web build does",
+// which holds for which face is chosen and for nothing after that. Glyphs here
+// are rasterised to greyscale coverage (`cosmic-text-0.15.0/src/swash.rs:65`):
+// there is no subpixel rendering, and with `web-colors` on that coverage is
+// blended with no gamma or contrast correction
+// (`iced_wgpu-0.14.0/src/text.rs:16-20`), where a browser on Windows normally
+// draws ClearType. At 10 and 11 px a regular stem is under a pixel wide and
+// rarely lands at full coverage, so a colour reads fainter here than the same
+// colour at the same size in SindriCAD, and a contrast ratio worked out from
+// the token values flatters every line of small text in this application.
 pub const FONT: Font = Font::with_name("Inter");
 pub const TEXT_SIZE: f32 = 13.0;
 pub const TEXT_SIZE_SMALL: f32 = 11.0;
