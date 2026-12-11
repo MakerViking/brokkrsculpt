@@ -247,13 +247,38 @@ impl Brokkr {
 
         match self.top_menu {
             // Over everything, and offset down past the bar it drops from.
-            Some(which) => stack![
-                body,
-                container(self.top_menu_panel(which))
-                    .padding(Padding { top: 40.0, ..Padding::ZERO }),
-                self.resize_frame(),
-            ]
-            .into(),
+            //
+            // **Each menu at a depth of its own, which is what the empty
+            // layers are for.** A card and both menus are, to the widget
+            // tree, one scrollable each: the containers and the `opaque`
+            // around it pass its identity straight through
+            // (`iced_widget-0.14.2/src/container.rs:236-250`,
+            // `helpers.rs:600-614`). A tree keeps the state of a widget whose
+            // kind has not changed at its place
+            // (`iced_core-0.14.0/src/widget/tree.rs:63-67`), and how far a
+            // scrollable is scrolled is its state. So with all three at the
+            // same depth, whatever replaced a scrolled menu inside one update
+            // opened scrolled by as much:
+            // "Welcome screen", chosen from the foot of a Help menu in a short
+            // window, raised the welcome card with its first row -- the scale
+            // control, put first so that it is always showing -- above the top
+            // of the window. A card is the second layer, the File menu the
+            // third and the Help menu the fourth, so each finds something that
+            // is not a scrollable where the last one was and starts at its
+            // top.
+            //
+            // The empty layers cost nothing: a stack takes its size from its
+            // first layer, which is still `body`, and a `space` has no size
+            // and takes no event.
+            Some(which) => {
+                let menu = container(self.top_menu_panel(which))
+                    .padding(Padding { top: 40.0, ..Padding::ZERO });
+                match which {
+                    TopMenu::File => stack![body, space(), menu, self.resize_frame()],
+                    TopMenu::Help => stack![body, space(), space(), menu, self.resize_frame()],
+                }
+                .into()
+            }
             None => stack![body, self.resize_frame()].into(),
         }
     }
@@ -4171,7 +4196,7 @@ mod tests {
 
     /// Everything a laid-out tree says about itself that these tests read:
     /// each run of text with the box it was given, and each scrollable with
-    /// its own box and the box of what is inside it.
+    /// its own box, the box of what is inside it and how far it is scrolled.
     ///
     /// Gathered by walking the tree with an `Operation`, which is the one way
     /// iced lets anything outside a widget ask where it ended up. The text is
@@ -4181,6 +4206,8 @@ mod tests {
     struct Found {
         texts: Vec<(String, Rectangle)>,
         scrollables: Vec<(Rectangle, Rectangle)>,
+        /// How far each of `scrollables` is scrolled, in the same order.
+        scrolled: Vec<Vector>,
     }
 
     impl Operation for Found {
@@ -4197,10 +4224,11 @@ mod tests {
             _id: Option<&widget::Id>,
             bounds: Rectangle,
             content_bounds: Rectangle,
-            _translation: Vector,
+            translation: Vector,
             _state: &mut dyn widget::operation::Scrollable,
         ) {
             self.scrollables.push((bounds, content_bounds));
+            self.scrolled.push(translation);
         }
     }
 
@@ -4240,17 +4268,46 @@ mod tests {
             );
             matches[0]
         }
+
+        /// How far down that same scrollable is scrolled.
+        fn scrolled_around(&self, inside: Rectangle, width: f32) -> f32 {
+            let found = self.scrollable_around(inside, width);
+            let at = self
+                .scrollables
+                .iter()
+                .position(|each| *each == found)
+                .expect("it was found a moment ago");
+            self.scrolled[at].y
+        }
     }
 
     /// Lay an element out in a window of `window` layout pixels, and hand back
     /// the layout with everything [`Found`] in it.
     fn laid_out(element: &mut Element<'_, Message>, window: Size) -> (Node, Found) {
-        let renderer = renderer();
         let mut tree = Tree::new(&*element);
+        laid_out_through(&mut tree, element, window)
+    }
+
+    /// The same, through a tree that is already there, reconciled with the
+    /// element first.
+    ///
+    /// **This is what the window does between one update and the next**: it
+    /// keeps the tree and diffs the new view into it
+    /// (`iced_runtime-0.14.0/src/user_interface.rs:100-101`), and that is how
+    /// a widget's state outlives the view that made it. A test that builds a
+    /// fresh tree for every view can never see state carried from one to the
+    /// next, whether it should have been or not.
+    fn laid_out_through(
+        tree: &mut Tree,
+        element: &mut Element<'_, Message>,
+        window: Size,
+    ) -> (Node, Found) {
+        let renderer = renderer();
+        tree.diff(&*element);
         let node =
-            element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, window));
+            element.as_widget_mut().layout(tree, &renderer, &Limits::new(Size::ZERO, window));
         let mut found = Found::default();
-        element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+        element.as_widget_mut().operate(tree, Layout::new(&node), &renderer, &mut found);
         (node, found)
     }
 
@@ -4629,6 +4686,119 @@ mod tests {
         assert_eq!((smaller.x, smaller.width), (154.0, 44.0));
         assert_eq!((larger.x, larger.width), (266.0, 44.0));
         assert!(close_to(smaller.y, row) && close_to(larger.y, row), "the buttons moved");
+    }
+
+    /// **Whatever replaces a scrolled menu opens at its own top.**
+    ///
+    /// A card and both title bar menus are each one scrollable to the widget
+    /// tree, and a tree keeps a widget's state while the same kind of widget
+    /// stays at the same place. When they shared a place, a menu scrolled to
+    /// its end handed the distance on to whatever one press put there
+    /// instead. "Welcome screen", pressed at the foot of a Help menu in a
+    /// short window, raised the welcome card scrolled as far as the menu had
+    /// been, with its first row -- the scale control -- above the top of the
+    /// window.
+    ///
+    /// **One tree is carried through, as the window carries it.** With a
+    /// fresh tree for each view there is no state to inherit and this passes
+    /// whatever the layers are. The first assertion of each half is that the
+    /// menu did scroll, and the third is that what replaced it had room to
+    /// stay scrolled: without both, a zero proves nothing.
+    #[test]
+    fn whatever_replaces_a_scrolled_menu_opens_at_its_own_top() {
+        // Short enough that the Help menu scrolls, with nothing else changed.
+        const SHORT: Size = Size { width: 683.0, height: 280.0 };
+        const TO_THE_END: iced::mouse::Event = iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -100.0 },
+        };
+
+        /// Turn the wheel a long way down over `at`, through the tree the
+        /// window would be holding.
+        fn scroll_to_the_end(tree: &mut Tree, view: &mut Element<'_, Message>, at: iced::Point) {
+            let renderer = renderer();
+            let node =
+                view.as_widget_mut().layout(tree, &renderer, &Limits::new(Size::ZERO, SHORT));
+            let mut published = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut published);
+            view.as_widget_mut().update(
+                tree,
+                &iced::Event::Mouse(TO_THE_END),
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(at),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(SHORT),
+            );
+        }
+
+        // Help, scrolled to its end, and then the welcome screen from it.
+        let mut app = app();
+        update(&mut app, Message::TopMenuToggled(TopMenu::Help));
+        let mut view = app.view();
+        let mut tree = Tree::new(&view);
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        let label = found.text("Interface scale");
+        scroll_to_the_end(&mut tree, &mut view, centre(label));
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        assert!(
+            found.scrolled_around(label, 178.0) > 20.0,
+            "the Help menu did not scroll, so it has nothing to hand on"
+        );
+        drop(view);
+
+        update(&mut app, Message::WelcomeOpened);
+        assert!(app.welcome && app.top_menu.is_none(), "the fixture did not swap the two");
+        let mut view = app.view();
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        let larger = found.text("A+");
+        let (bounds, content) = found.scrollable_around(larger, SHORT.width);
+        assert!(
+            content.height > bounds.height + 20.0,
+            "the welcome card fits, so it could not have stayed scrolled"
+        );
+        assert_eq!(
+            found.scrolled_around(larger, SHORT.width),
+            0.0,
+            "the welcome card opened scrolled by what the Help menu left behind"
+        );
+        drop(view);
+
+        // File, scrolled to its end, and then Help beside it.
+        let mut app = self::app();
+        let mut recent = crate::recent::Recent::load_from(None);
+        for index in 0..10 {
+            recent.record(&crate::paths::absolute(&format!("models/sculpt-{index}.brokkr")));
+        }
+        app.recent = recent;
+        update(&mut app, Message::TopMenuToggled(TopMenu::File));
+        let mut view = app.view();
+        let mut tree = Tree::new(&view);
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        let last = found.text("Check the printer");
+        scroll_to_the_end(&mut tree, &mut view, iced::Point::new(last.x + 20.0, 120.0));
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        assert!(
+            found.scrolled_around(last, 178.0) > 20.0,
+            "the File menu did not scroll, so it has nothing to hand on"
+        );
+        drop(view);
+
+        update(&mut app, Message::TopMenuToggled(TopMenu::Help));
+        assert_eq!(app.top_menu, Some(TopMenu::Help), "the fixture did not swap the two");
+        let mut view = app.view();
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        let label = found.text("Interface scale");
+        let (bounds, content) = found.scrollable_around(label, 178.0);
+        assert!(
+            content.height > bounds.height + 20.0,
+            "the Help menu fits, so it could not have stayed scrolled"
+        );
+        assert_eq!(
+            found.scrolled_around(label, 178.0),
+            0.0,
+            "the Help menu opened scrolled by what the File menu left behind"
+        );
     }
 
     /// **The tool's own menu scrolls inside a viewport shorter than it is.**
