@@ -12276,6 +12276,123 @@ mod tests {
         assert!(app.unsaved, "escape discarded the work it was asking about");
     }
 
+    /// The bug-report card was in neither guard: the pointer early return
+    /// named `confirm` and `orient_prompt` only, so a press beside the card
+    /// carved the model the report was about while the user described it.
+    #[test]
+    fn a_press_beside_the_bug_report_card_does_not_sculpt() {
+        let mut app = app();
+        update(&mut app, Message::BugReportOpened);
+        assert!(app.bug_report.is_some(), "the dialog never opened");
+
+        let front = app.camera.eye().normalize() * MODEL_RADIUS_MM;
+        let before = app.doc.active_volume().sample_world(front);
+        press(&mut app, centre_of_viewport());
+        release(&mut app);
+
+        assert_eq!(
+            app.doc.active_volume().sample_world(front),
+            before,
+            "a press reached the model behind the card"
+        );
+        assert!(app.drag.is_none(), "it started a stroke behind the card");
+        assert!(!app.unsaved, "it dirtied a document nobody had touched");
+    }
+
+    #[test]
+    fn discard_runs_the_pending_action() {
+        let mut app = app_with_unsaved_work();
+        update(&mut app, Message::NewSculpt);
+        update(&mut app, Message::ConfirmAnswered(ConfirmChoice::Discard));
+
+        assert!(app.confirm.is_none());
+        assert!(!app.unsaved, "the fresh sphere is not unsaved work");
+        assert!(!app.history.can_undo(), "the reset did not happen");
+    }
+
+    #[test]
+    fn cancel_leaves_everything_exactly_as_it_was() {
+        let mut app = app_with_unsaved_work();
+        let bricks = app.doc.active_volume().brick_coords().count();
+        update(&mut app, Message::NewSculpt);
+        update(&mut app, Message::ConfirmAnswered(ConfirmChoice::Cancel));
+
+        assert!(app.confirm.is_none());
+        assert!(app.unsaved, "cancel cleared the unsaved marker");
+        assert_eq!(
+            app.doc.active_volume().brick_coords().count(),
+            bricks,
+            "cancel reset the sculpt anyway"
+        );
+    }
+
+    /// Save-then-continue, for a document that already has a file.
+    #[test]
+    fn saving_from_the_prompt_writes_the_file_and_then_acts() {
+        let directory =
+            std::env::temp_dir().join(format!("brokkr-confirm-save-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("sculpt.brokkr");
+
+        let mut app = app_with_unsaved_work();
+        app.save_project(&path);
+        assert!(!app.unsaved);
+
+        // Dirty it again so the prompt has something to be about.
+        press(&mut app, Vector::new(SIZE.x / 2.0 + 12.0, SIZE.y / 2.0));
+        release(&mut app);
+        assert!(app.unsaved);
+
+        update(&mut app, Message::NewSculpt);
+        update(&mut app, Message::ConfirmAnswered(ConfirmChoice::Save));
+
+        assert!(app.confirm.is_none(), "the prompt stayed up after a good save");
+        assert!(!app.history.can_undo(), "the pending New did not run after the save");
+        // And the file on disk is the sculpt as it was, not the fresh sphere.
+        let mut reopened = Brokkr::with_tablet(crate::tablet::Tablet::inert());
+        reopened.open_project(&path);
+        assert!(reopened.status.starts_with("opened"), "open reported: {}", reopened.status);
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// A save that fails must not be treated as a save. Continuing here would
+    /// quit on a file that was never written, which is the exact loss the
+    /// prompt exists to prevent.
+    #[test]
+    fn a_failed_save_from_the_prompt_does_not_continue() {
+        let mut app = app_with_unsaved_work();
+        app.project_path = Some(
+            std::env::temp_dir()
+                .join(format!("brokkr-absent-{}", std::process::id()))
+                .join("nope")
+                .join("sculpt.brokkr"),
+        );
+
+        update(&mut app, Message::NewSculpt);
+        update(&mut app, Message::ConfirmAnswered(ConfirmChoice::Save));
+
+        assert!(app.status.contains("could not"), "reported: {}", app.status);
+        assert_eq!(
+            app.confirm,
+            Some(PendingAction::NewSculpt),
+            "the prompt was dismissed by a save that did not happen"
+        );
+        assert!(app.unsaved, "a failed save cleared the marker");
+        assert!(app.history.can_undo(), "the sculpt was discarded on a failed save");
+    }
+
+    /// Dismissing the file dialog is not an answer to the prompt.
+    #[test]
+    fn dismissing_the_save_dialog_leaves_the_prompt_up() {
+        let mut app = app_with_unsaved_work();
+        update(&mut app, Message::NewSculpt);
+        update(&mut app, Message::SavedThenContinue(None));
+
+        assert_eq!(app.confirm, Some(PendingAction::NewSculpt));
+        assert!(app.history.can_undo(), "the sculpt was discarded");
+    }
+
     // --- the interface scale ---------------------------------------------------
 
     /// Press a key whose two spellings differ, which is what a shifted key and
@@ -12882,123 +12999,6 @@ mod tests {
                 drop(app.view());
             }
         }
-    }
-
-    /// The bug-report card was in neither guard: the pointer early return
-    /// named `confirm` and `orient_prompt` only, so a press beside the card
-    /// carved the model the report was about while the user described it.
-    #[test]
-    fn a_press_beside_the_bug_report_card_does_not_sculpt() {
-        let mut app = app();
-        update(&mut app, Message::BugReportOpened);
-        assert!(app.bug_report.is_some(), "the dialog never opened");
-
-        let front = app.camera.eye().normalize() * MODEL_RADIUS_MM;
-        let before = app.doc.active_volume().sample_world(front);
-        press(&mut app, centre_of_viewport());
-        release(&mut app);
-
-        assert_eq!(
-            app.doc.active_volume().sample_world(front),
-            before,
-            "a press reached the model behind the card"
-        );
-        assert!(app.drag.is_none(), "it started a stroke behind the card");
-        assert!(!app.unsaved, "it dirtied a document nobody had touched");
-    }
-
-    #[test]
-    fn discard_runs_the_pending_action() {
-        let mut app = app_with_unsaved_work();
-        update(&mut app, Message::NewSculpt);
-        update(&mut app, Message::ConfirmAnswered(ConfirmChoice::Discard));
-
-        assert!(app.confirm.is_none());
-        assert!(!app.unsaved, "the fresh sphere is not unsaved work");
-        assert!(!app.history.can_undo(), "the reset did not happen");
-    }
-
-    #[test]
-    fn cancel_leaves_everything_exactly_as_it_was() {
-        let mut app = app_with_unsaved_work();
-        let bricks = app.doc.active_volume().brick_coords().count();
-        update(&mut app, Message::NewSculpt);
-        update(&mut app, Message::ConfirmAnswered(ConfirmChoice::Cancel));
-
-        assert!(app.confirm.is_none());
-        assert!(app.unsaved, "cancel cleared the unsaved marker");
-        assert_eq!(
-            app.doc.active_volume().brick_coords().count(),
-            bricks,
-            "cancel reset the sculpt anyway"
-        );
-    }
-
-    /// Save-then-continue, for a document that already has a file.
-    #[test]
-    fn saving_from_the_prompt_writes_the_file_and_then_acts() {
-        let directory =
-            std::env::temp_dir().join(format!("brokkr-confirm-save-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("sculpt.brokkr");
-
-        let mut app = app_with_unsaved_work();
-        app.save_project(&path);
-        assert!(!app.unsaved);
-
-        // Dirty it again so the prompt has something to be about.
-        press(&mut app, Vector::new(SIZE.x / 2.0 + 12.0, SIZE.y / 2.0));
-        release(&mut app);
-        assert!(app.unsaved);
-
-        update(&mut app, Message::NewSculpt);
-        update(&mut app, Message::ConfirmAnswered(ConfirmChoice::Save));
-
-        assert!(app.confirm.is_none(), "the prompt stayed up after a good save");
-        assert!(!app.history.can_undo(), "the pending New did not run after the save");
-        // And the file on disk is the sculpt as it was, not the fresh sphere.
-        let mut reopened = Brokkr::with_tablet(crate::tablet::Tablet::inert());
-        reopened.open_project(&path);
-        assert!(reopened.status.starts_with("opened"), "open reported: {}", reopened.status);
-
-        std::fs::remove_dir_all(&directory).ok();
-    }
-
-    /// A save that fails must not be treated as a save. Continuing here would
-    /// quit on a file that was never written, which is the exact loss the
-    /// prompt exists to prevent.
-    #[test]
-    fn a_failed_save_from_the_prompt_does_not_continue() {
-        let mut app = app_with_unsaved_work();
-        app.project_path = Some(
-            std::env::temp_dir()
-                .join(format!("brokkr-absent-{}", std::process::id()))
-                .join("nope")
-                .join("sculpt.brokkr"),
-        );
-
-        update(&mut app, Message::NewSculpt);
-        update(&mut app, Message::ConfirmAnswered(ConfirmChoice::Save));
-
-        assert!(app.status.contains("could not"), "reported: {}", app.status);
-        assert_eq!(
-            app.confirm,
-            Some(PendingAction::NewSculpt),
-            "the prompt was dismissed by a save that did not happen"
-        );
-        assert!(app.unsaved, "a failed save cleared the marker");
-        assert!(app.history.can_undo(), "the sculpt was discarded on a failed save");
-    }
-
-    /// Dismissing the file dialog is not an answer to the prompt.
-    #[test]
-    fn dismissing_the_save_dialog_leaves_the_prompt_up() {
-        let mut app = app_with_unsaved_work();
-        update(&mut app, Message::NewSculpt);
-        update(&mut app, Message::SavedThenContinue(None));
-
-        assert_eq!(app.confirm, Some(PendingAction::NewSculpt));
-        assert!(app.history.can_undo(), "the sculpt was discarded");
     }
 
     // --- the recent list and the crash net -----------------------------------
