@@ -1692,46 +1692,6 @@ fn key_event(
 /// row move.
 pub(crate) const RENAME_FIELD: &str = "brokkr-body-rename";
 
-/// Whether a message leaves a rename in flight alone, or ends it.
-///
-/// **The list is inverted on purpose, and that is the whole reason this is a
-/// function rather than a call at each site that ends a rename.** Committing
-/// keeps what the user typed and closing without committing throws it away, so
-/// the safe default for a message nobody thought about is to commit. Written
-/// the other way round -- a list of messages that DO commit -- a message added
-/// next year would default to leaving a field open over a document that has
-/// moved on underneath it, and nothing would fail.
-///
-/// The five that keep it open:
-///
-/// * the field's own keystrokes, which are the rename;
-/// * every key press, because Escape is captured by the focused field itself
-///   (`text_input.rs:1235-1244`) and only reaches the application once the
-///   field has already been blurred -- at which point it must still REVERT,
-///   and a commit here would have eaten it first. Keeping every key press
-///   rather than picking Escape out of them keeps the "no key is decoded
-///   outside `viewport::shortcut`" rule intact;
-/// * `MenuClosed`, which is what Escape becomes and which reverts;
-/// * the frame tick and a pointer merely moving. A pointer PRESS is the user
-///   leaving, and does commit;
-/// * the two gesture-END messages, and this one is not symmetry -- it is a
-///   real bug's fix. A press is captured by the focused field, but a RELEASE
-///   is not: iced 0.14 captures `KeyReleased` for the literal `v` and nothing
-///   else (`text_input.rs:1249-1261`), so releasing the `s`, `u` or `h` of a
-///   body called "Head" or "Skull" arrives here Ignored, decoded by
-///   [`key_event`] into [`Message::SizingEnded`] or
-///   [`Message::MaskPeekEnded`], and the default committed the half-typed
-///   name and closed the field. Both messages clear one field of session
-///   state and by construction touch no document, so keeping the rename open
-///   across them is unconditionally right rather than a lesser evil.
-///
-/// Note which press that is: `Message::Pointer(Pressed)` is raised only for a
-/// press INSIDE the viewport (`viewport::route_pointer` bounds-checks it), so
-/// it is not the whole of "the user clicked away". A press that landed on
-/// nothing -- the empty scrollable under the last body row, the panel
-/// background -- arrives as [`Message::PressedNothing`], which is on no list
-/// here and therefore commits. That message exists for exactly this, because
-/// the field has already blurred itself by then.
 /// Whether a message belongs to a gizmo session, or ends it.
 ///
 /// The allowlist is deliberately short and deliberately errs toward COMMITTING:
@@ -1744,6 +1704,13 @@ pub(crate) const RENAME_FIELD: &str = "brokkr-body-rename";
 /// its own merits. Escape's `MenuClosed` is on it because Escape is how a
 /// session is ABANDONED, and committing on the way past would be the opposite
 /// of what was pressed.
+///
+/// The two layout messages are on it because neither is the user acting on
+/// anything. `TimelineResized` is raised by the window as it lays itself out,
+/// so before it was listed here **resizing the window with the gizmo up ended
+/// the session**: the placement so far was committed as its own undo step and
+/// the gizmo armed again from scratch, for a drag of the window's edge. A
+/// change of interface scale relays the window out and so sends one too.
 fn keeps_the_gizmo_armed(message: &Message) -> bool {
     match message {
         // The gesture itself, and the camera moves that happen around it.
@@ -1754,6 +1721,9 @@ fn keeps_the_gizmo_armed(message: &Message) -> bool {
         // Framing the active body is how a user gets back to what they are
         // placing; it changes no document state at all.
         Message::CameraFramedOnActive => true,
+        // Layout, which touches no document: the window reporting a size, and
+        // the interface being drawn larger or smaller.
+        Message::TimelineResized(_) | Message::InterfaceScaleStepped(_) => true,
         _ => false,
     }
 }
@@ -1792,12 +1762,61 @@ fn dismisses_the_welcome(message: &Message) -> bool {
     )
 }
 
+/// Whether a message leaves a rename in flight alone, or ends it.
+///
+/// **The list is inverted on purpose, and that is the whole reason this is a
+/// function rather than a call at each site that ends a rename.** Committing
+/// keeps what the user typed and closing without committing throws it away, so
+/// the safe default for a message nobody thought about is to commit. Written
+/// the other way round -- a list of messages that DO commit -- a message added
+/// next year would default to leaving a field open over a document that has
+/// moved on underneath it, and nothing would fail.
+///
+/// The six that keep it open:
+///
+/// * the field's own keystrokes, which are the rename;
+/// * every key press, because Escape is captured by the focused field itself
+///   (`text_input.rs:1235-1244`) and only reaches the application once the
+///   field has already been blurred -- at which point it must still REVERT,
+///   and a commit here would have eaten it first. Keeping every key press
+///   rather than picking Escape out of them keeps the "no key is decoded
+///   outside `viewport::shortcut`" rule intact;
+/// * `MenuClosed`, which is what Escape becomes and which reverts;
+/// * the frame tick and a pointer merely moving. A pointer PRESS is the user
+///   leaving, and does commit;
+/// * the two gesture-END messages, and this one is not symmetry -- it is a
+///   real bug's fix. A press is captured by the focused field, but a RELEASE
+///   is not: iced 0.14 captures `KeyReleased` for the literal `v` and nothing
+///   else (`text_input.rs:1249-1261`), so releasing the `s`, `u` or `h` of a
+///   body called "Head" or "Skull" arrives here Ignored, decoded by
+///   [`key_event`] into [`Message::SizingEnded`] or
+///   [`Message::MaskPeekEnded`], and the default committed the half-typed
+///   name and closed the field. Both messages clear one field of session
+///   state and by construction touch no document, so keeping the rename open
+///   across them is unconditionally right rather than a lesser evil;
+/// * the two LAYOUT messages, `TimelineResized` and `InterfaceScaleStepped`.
+///   Neither is the user doing anything to the document. The first is the
+///   window reporting how wide it has laid the timeline out, which it does
+///   by itself whenever the window is resized or the interface rescaled; the
+///   second changes how large everything is drawn. Off this list, dragging
+///   the window's edge committed a half-typed name, and so would making the
+///   text large enough to read while typing one.
+///
+/// Note which press that is: `Message::Pointer(Pressed)` is raised only for a
+/// press INSIDE the viewport (`viewport::route_pointer` bounds-checks it), so
+/// it is not the whole of "the user clicked away". A press that landed on
+/// nothing -- the empty scrollable under the last body row, the panel
+/// background -- arrives as [`Message::PressedNothing`], which is on no list
+/// here and therefore commits. That message exists for exactly this, because
+/// the field has already blurred itself by then.
 fn keeps_the_rename_open(message: &Message) -> bool {
     match message {
         Message::BodyRenameEdited(_) => true,
         Message::KeyPressed { .. } | Message::MenuClosed => true,
         Message::SizingEnded | Message::MaskPeekEnded => true,
         Message::Frame => true,
+        // Layout, which touches no document. See the list above.
+        Message::TimelineResized(_) | Message::InterfaceScaleStepped(_) => true,
         Message::Pointer(event) => !matches!(event, PointerEvent::Pressed { .. }),
         _ => false,
     }
@@ -6502,6 +6521,19 @@ impl Brokkr {
             let _ = writeln!(out, "os: {}", crate::report::os_build());
         }
         let _ = writeln!(out, "wgpu: {}", self.shared.adapter_summary());
+        // **How the display is set up**, which the report that asked for
+        // larger text could not be read without: was the system already
+        // scaling, by how much, and how large a window did the interface have
+        // to fit in. Measured by the render callback and not asked of the
+        // window, so it is what the last frame was really drawn at.
+        let _ = writeln!(
+            out,
+            "{}",
+            crate::interface::describe(
+                self.interface_scale,
+                self.shared.surface().map(|surface| (surface.window, surface.factor)),
+            )
+        );
         let _ = writeln!(
             out,
             "model: voxel {:.3} mm, {} dense + {} uniform bricks, {:.1} MB",
@@ -8977,7 +9009,12 @@ impl Brokkr {
     /// * `cube_hover`, which lights the part of the cube that was under the
     ///   old cursor;
     /// * `sizing`, which can only still be set here under a card, where it is
-    ///   stale. Clearing it is all that `SizingEnded` does.
+    ///   stale. Clearing it is all that `SizingEnded` does;
+    /// * the surface the last frame published, whose factor was measured with
+    ///   the old scale. See [`SharedFrame::forget_surface`]. Forgetting it also
+    ///   makes the next frame report the viewport's size as a change, which is
+    ///   what rebuilds the gizmo at the new one without waiting for the
+    ///   pointer to move.
     ///
     /// **`top_menu` is deliberately kept.** It is which menu is open and not
     /// where, so there is nothing in it to go stale -- and the Help menu holds
@@ -9011,8 +9048,40 @@ impl Brokkr {
             self.refresh_cube();
         }
         self.sizing = None;
+        self.shared.forget_surface();
         self.refresh_overlay();
         self.status = crate::interface::said(next, &crate::interface::save(next));
+    }
+
+    /// Adopt a new size for the 3D view, and rebuild what was built from the
+    /// old one.
+    ///
+    /// **The gizmo is built from `viewport_size` and then stays on screen**,
+    /// which nothing else drawn here does. Every one of its dimensions is a
+    /// number of pixels converted to world units through the view's height,
+    /// so a gizmo built for the old size is drawn too large or too small --
+    /// while a pick against it uses the size the press itself carried, and so
+    /// lands beside the handle on screen. It used to heal only when a hover
+    /// change or a camera move happened to rebuild it.
+    ///
+    /// Both sources of a size come through here, and both are needed. The
+    /// frame tick brings the size the last frame was laid out at, which is the
+    /// only source when the pointer is still: a window resized or an interface
+    /// rescaled from the keyboard sends no pointer event. A pointer event
+    /// brings its own, and may be the first to carry a new size -- and if it
+    /// merely stored it, the frame tick would find nothing changed and the
+    /// rebuild would never happen.
+    ///
+    /// A size that is the one already held does nothing, which is nearly
+    /// every call: a pointer event carries the size whether it changed or not.
+    fn viewport_resized_to(&mut self, size: Vec2) {
+        if size == self.viewport_size {
+            return;
+        }
+        self.viewport_size = size;
+        if self.gizmo.is_some() {
+            self.refresh_gizmo();
+        }
     }
 
     fn on_pointer(&mut self, event: PointerEvent) {
@@ -9047,7 +9116,7 @@ impl Brokkr {
                 self.refresh_overlay();
             }
             PointerEvent::Pressed { button, position, size } => {
-                self.viewport_size = Vec2::new(size.x, size.y);
+                self.viewport_resized_to(Vec2::new(size.x, size.y));
                 let position = Vec2::new(position.x, position.y);
                 self.cursor = Some(position);
 
@@ -9300,7 +9369,7 @@ impl Brokkr {
                 self.refresh_overlay();
             }
             PointerEvent::Moved { position, size } => {
-                self.viewport_size = Vec2::new(size.x, size.y);
+                self.viewport_resized_to(Vec2::new(size.x, size.y));
                 let position = Vec2::new(position.x, position.y);
                 let delta = self.cursor.map(|previous| position - previous).unwrap_or(Vec2::ZERO);
                 self.cursor = Some(position);
@@ -9414,7 +9483,7 @@ impl Brokkr {
                 self.refresh_overlay();
             }
             PointerEvent::Scrolled { amount, position, size } => {
-                self.viewport_size = Vec2::new(size.x, size.y);
+                self.viewport_resized_to(Vec2::new(size.x, size.y));
                 let position = Vec2::new(position.x, position.y);
                 // The anchor rule lives in `navigation_anchor`, and it is the
                 // whole of the fix for "I cannot zoom in to work on a detail"
@@ -9529,6 +9598,19 @@ impl Brokkr {
                     self.record_session_facts();
                 }
                 self.record_status_change();
+                // The 3D view's size as the last frame was laid out, when that
+                // has changed. This is the route by which a resize with a
+                // still pointer reaches the gizmo: see `viewport_resized_to`.
+                // A size under one pixel either way is a window squeezed to
+                // nothing on its way somewhere else, and is skipped: the size
+                // the gizmo was last built for stands until there is a view
+                // to build it for again.
+                if let Some(size) = self.shared.take_viewport_change()
+                    && size.x >= 1.0
+                    && size.y >= 1.0
+                {
+                    self.viewport_resized_to(size);
+                }
                 if self.advance_flight(elapsed_ms) {
                     self.publish_camera();
                 }
@@ -12517,11 +12599,19 @@ mod tests {
         app.on_pointer(PointerEvent::Released { button: PointerButton::Right });
         update(&mut app, Message::TopMenuToggled(TopMenu::Help));
 
+        // And a frame has been drawn, so there is a surface on record.
+        app.shared.set_surface(crate::viewport::Surface {
+            window: (1536, 1152),
+            factor: 1.5,
+            viewport: Vec2::new(SIZE.x, SIZE.y),
+        });
+
         let remembered = |app: &Brokkr| {
             app.cursor.is_some()
                 && app.hover.is_some()
                 && app.hover_body.is_some()
                 && app.menu.is_some()
+                && app.shared.surface().is_some()
                 && !app.shared.overlay_snapshot().lines.is_empty()
         };
         assert!(remembered(&app), "the fixture did not set up what the change is to forget");
@@ -12538,6 +12628,11 @@ mod tests {
         assert!(
             app.shared.overlay_snapshot().lines.is_empty(),
             "the brush ring is still drawn where the pointer used to be"
+        );
+        assert_eq!(
+            app.shared.surface(),
+            None,
+            "the surface measured with the old scale is still on record for the diagnostics"
         );
         assert_eq!(app.top_menu, Some(TopMenu::Help), "the menu holding the buttons was closed");
 
@@ -12558,6 +12653,70 @@ mod tests {
         update(app, Message::InterfaceScaleStepped(ScaleStep::Larger));
         assert!(app.cube_hover.is_none(), "a cube face stayed lit under a pointer that moved");
         assert!(app.cube_menu.is_none(), "the cube's menu stayed up at a pixel that has moved");
+    }
+
+    /// The whole display line, in each state it can be in, read out of the
+    /// real diagnostics.
+    ///
+    /// The numbers are a 1024x768 layout on a display the system scales to
+    /// 150%, which is 1536x1152 physical pixels. After a step to 125% the
+    /// window is the same pixels, iced lays it out at 1.5 x 1.25 = 1.875, and
+    /// the system's own scale must still read 1.50: that it does is the proof
+    /// the two factors are being told apart and not merely printed.
+    ///
+    /// **Between the step and the next frame the line says it does not know.**
+    /// The factor on record then was measured with the old scale, and divided
+    /// by the new one it would report a system scale of 1.20 that no display
+    /// was ever set to.
+    #[test]
+    fn the_diagnostics_name_the_interface_scale_the_system_scale_and_the_window() {
+        let display_line = |app: &Brokkr| {
+            let report = app.diagnostics();
+            let lines: Vec<&str> = report.lines().collect();
+            let at = lines
+                .iter()
+                .position(|line| line.starts_with("display:"))
+                .unwrap_or_else(|| panic!("the diagnostics have no display line:\n{report}"));
+            assert!(
+                lines[at - 1].starts_with("wgpu:"),
+                "the display line does not follow the adapter's:\n{report}"
+            );
+            lines[at].to_string()
+        };
+        let drawn_at = |app: &Brokkr, factor: f32| {
+            app.shared.set_surface(crate::viewport::Surface {
+                window: (1536, 1152),
+                factor,
+                viewport: Vec2::new(SIZE.x, SIZE.y),
+            });
+        };
+        let mut app = app();
+
+        assert_eq!(
+            display_line(&app),
+            "display: interface scale 100%, os scale and window size not known yet \
+             (no frame drawn)"
+        );
+
+        drawn_at(&app, 1.5);
+        assert_eq!(
+            display_line(&app),
+            "display: interface scale 100%, os scale 1.50, window 1536x1152 px, layout 1024x768"
+        );
+
+        key(&mut app, "+", command());
+        assert_eq!(
+            display_line(&app),
+            "display: interface scale 125%, os scale and window size not known yet \
+             (no frame drawn)",
+            "a factor measured with the old scale was divided by the new one"
+        );
+
+        drawn_at(&app, 1.875);
+        assert_eq!(
+            display_line(&app),
+            "display: interface scale 125%, os scale 1.50, window 1536x1152 px, layout 819x614"
+        );
     }
 
     /// **The test builder must not read the scale from this machine.**
@@ -16253,7 +16412,7 @@ mod export_tests {
     fn the_diagnostics_carry_what_a_bug_report_needs() {
         let app = app();
         let report = app.diagnostics();
-        for expected in ["BrokkrSculpt", "model:", "view:", "tablet:", "spacemouse:"] {
+        for expected in ["BrokkrSculpt", "display:", "model:", "view:", "tablet:", "spacemouse:"] {
             assert!(report.contains(expected), "diagnostics are missing {expected}:\n{report}");
         }
         // The platform line is one or the other, never neither. `session:`
@@ -20745,7 +20904,7 @@ mod rename_tests {
     /// on; a message wrongly left out closes the field mid-word.
     #[test]
     fn only_the_field_its_keys_and_the_ambient_ticks_keep_a_rename_open() {
-        let keeps: [Message; 6] = [
+        let keeps: [Message; 8] = [
             Message::BodyRenameEdited("half a name".to_string()),
             Message::KeyPressed {
                 key: iced::keyboard::Key::Character("1".into()),
@@ -20759,6 +20918,11 @@ mod rename_tests {
                 size: iced::Vector::new(800.0, 600.0),
             }),
             Message::Pointer(PointerEvent::Released { button: PointerButton::Left }),
+            // Layout. The window sends the first by itself while it is being
+            // resized, and the second is how somebody makes the field they
+            // are typing in large enough to read.
+            Message::TimelineResized(640.0),
+            Message::InterfaceScaleStepped(crate::interface::ScaleStep::Larger),
         ];
         for message in keeps {
             assert!(keeps_the_rename_open(&message), "{message:?} closed the rename field");
@@ -24630,5 +24794,185 @@ mod gizmo_tests {
         // And the placement is still exactly a translation, so both stayed on
         // the exact route.
         assert!(!both.route(app.doc.voxel_size()).is_lossy());
+    }
+
+    /// The two layout messages, as the window really sends them.
+    fn layout_messages() -> [Message; 2] {
+        [
+            Message::TimelineResized(640.0),
+            Message::InterfaceScaleStepped(crate::interface::ScaleStep::Larger),
+        ]
+    }
+
+    /// **Resizing the window, or the interface, is not the user acting on the
+    /// document**, so it must neither close a gizmo session nor commit a name
+    /// somebody is half way through typing.
+    ///
+    /// The session here has a move in it, because that is the one with
+    /// something to lose: closing it pushes the placement so far as an undo
+    /// step of its own and arms a fresh gizmo, so the next undo takes back
+    /// half a gesture. The count of undo entries is what tells a session that
+    /// survived from one that was quietly committed and reopened -- a gizmo is
+    /// armed either way.
+    ///
+    /// `Undo` is the control for both halves. It is on neither list, and it
+    /// does end the session and does commit the name, so the assertions above
+    /// it are capable of failing.
+    #[test]
+    fn a_layout_message_neither_ends_a_gizmo_session_nor_commits_a_rename() {
+        let mut session = app();
+        let mut naming = app();
+
+        let before = field(&session);
+        arm(&mut session);
+        drag_the_x_arrow(&mut session, 120.0);
+        assert_ne!(field(&session), before, "the fixture did not move the body");
+        let placement = session.gizmo.expect("armed").placement;
+        let entries = session.history.stats().undo_entries;
+
+        for message in layout_messages() {
+            let what = format!("{message:?}");
+            update(&mut session, message);
+            assert_eq!(
+                session.history.stats().undo_entries,
+                entries,
+                "{what} committed the session so far as an undo step of its own"
+            );
+            assert_eq!(
+                session.gizmo.map(|gizmo| gizmo.placement),
+                Some(placement),
+                "{what} replaced the gizmo session with a fresh one"
+            );
+        }
+        assert_eq!(session.scale_factor(), 1.25, "the scale message was refused, proving nothing");
+
+        update(&mut session, Message::Undo);
+        assert_eq!(field(&session), before, "the control failed: undo did not end the session");
+
+        // The rename, with the gizmo up as well so the two are seen to coexist.
+        let body = naming.doc.active();
+        let name_of = |app: &Brokkr| app.doc.node(body).expect("the body is there").name.clone();
+        let original = name_of(&naming);
+        arm(&mut naming);
+        update(&mut naming, Message::BodyRenameBegan(body));
+        update(&mut naming, Message::BodyRenameEdited("half a name".to_string()));
+        let typing = Some((body, "half a name".to_string()));
+        assert_eq!(naming.renaming, typing, "the fixture opened no rename");
+
+        for message in layout_messages() {
+            let what = format!("{message:?}");
+            update(&mut naming, message);
+            assert_eq!(naming.renaming, typing, "{what} closed the field somebody was typing in");
+            assert_eq!(name_of(&naming), original, "{what} committed a half-typed name");
+            assert!(naming.gizmo.is_some(), "{what} left no gizmo");
+        }
+
+        update(&mut naming, Message::Undo);
+        assert!(naming.renaming.is_none(), "the control failed: undo left the field open");
+        assert!(
+            naming.history.can_redo(),
+            "the control failed: undo committed no rename, so there was nothing for it to undo"
+        );
+    }
+
+    /// How far the gizmo's geometry reaches from its own origin, in world
+    /// units. It is drawn a fixed number of PIXELS across, so this is the one
+    /// number that says what viewport size it was built for.
+    fn gizmo_reach(app: &Brokkr) -> f32 {
+        let origin = app.gizmo.expect("armed").origin();
+        let batch = app.shared.gizmo_snapshot();
+        batch
+            .lines
+            .iter()
+            .chain(&batch.surfaces)
+            .map(|vertex| Vec3::from_array(vertex.position).distance(origin))
+            .fold(0.0, f32::max)
+    }
+
+    /// What the render callback publishes each frame, at a viewport of this
+    /// size.
+    fn frame_drawn_at(app: &mut Brokkr, viewport: Vec2) {
+        app.shared.set_surface(crate::viewport::Surface {
+            window: (1536, 1152),
+            factor: 1.5,
+            viewport,
+        });
+        update(app, Message::Frame);
+    }
+
+    /// **A resize with a still pointer reaches the gizmo within a frame.**
+    ///
+    /// The gizmo is a fixed number of pixels across, converted to world units
+    /// through the viewport's height, and the application used to learn that
+    /// height from pointer events alone. A window resized from the keyboard,
+    /// or an interface rescaled by a chord, sends none -- so the gizmo stayed
+    /// the size the old viewport wanted while a press was judged against the
+    /// new one, and the handles were not where they were drawn.
+    ///
+    /// Half the height means each pixel covers twice the world, so the same
+    /// gizmo reaches twice as far: that factor of two is the assertion.
+    ///
+    /// Two controls. A frame at the size already held must change nothing,
+    /// or this would pass on a rebuild that happens every frame. And a view
+    /// squeezed to nothing must be ignored, not adopted.
+    #[test]
+    fn the_gizmo_is_rebuilt_when_the_viewport_changes_size_without_the_pointer() {
+        let mut app = app();
+        arm(&mut app);
+        let at_full_height = gizmo_reach(&app);
+        assert!(at_full_height > 0.0, "the armed gizmo drew nothing to measure");
+        let drawn = app.shared.gizmo_snapshot();
+
+        frame_drawn_at(&mut app, Vec2::new(SIZE.x, SIZE.y));
+        assert_eq!(app.shared.gizmo_snapshot().lines, drawn.lines, "the same size was redrawn");
+        assert_eq!(app.shared.gizmo_snapshot().surfaces, drawn.surfaces);
+
+        // What going from 100% to 200% does to the room the view is given.
+        frame_drawn_at(&mut app, Vec2::new(SIZE.x / 2.0, SIZE.y / 2.0));
+        assert_eq!(app.viewport_size, Vec2::new(400.0, 300.0), "the new size was not adopted");
+        let at_half_height = gizmo_reach(&app);
+        assert!(
+            (at_half_height / at_full_height - 2.0).abs() < 0.01,
+            "half the height should reach twice as far: {at_full_height} became {at_half_height}"
+        );
+
+        frame_drawn_at(&mut app, Vec2::ZERO);
+        assert_eq!(app.viewport_size, Vec2::new(400.0, 300.0), "a view of no size was adopted");
+        assert_eq!(gizmo_reach(&app), at_half_height, "the gizmo was rebuilt for no view at all");
+    }
+
+    /// **The other route, and the reason the frame tick alone is not enough.**
+    ///
+    /// A pointer event carries the viewport's size, and can be the first
+    /// thing to carry a new one. When it merely STORED that size, the frame
+    /// tick that followed compared the published size against the stored one,
+    /// found them equal, and rebuilt nothing: the pointer had hidden the
+    /// change from the only code that acted on it.
+    ///
+    /// The pointer is parked in a corner, off the gizmo, before and after. A
+    /// move that changed which handle is lit would rebuild the gizmo for that
+    /// reason, and this would pass without the size having anything to do
+    /// with it.
+    #[test]
+    fn a_pointer_event_that_brings_a_new_viewport_size_rebuilds_the_gizmo_too() {
+        let mut app = app();
+        arm(&mut app);
+        let corner = Vector::new(2.0, 2.0);
+        app.on_pointer(PointerEvent::Moved { position: corner, size: SIZE });
+        assert_eq!(app.gizmo.expect("armed").hovered, None, "the corner is on a handle");
+        let at_full_height = gizmo_reach(&app);
+
+        app.on_pointer(PointerEvent::Moved {
+            position: corner,
+            size: Vector::new(SIZE.x / 2.0, SIZE.y / 2.0),
+        });
+
+        assert_eq!(app.gizmo.expect("armed").hovered, None, "the corner is on a handle");
+        let at_half_height = gizmo_reach(&app);
+        assert!(
+            (at_half_height / at_full_height - 2.0).abs() < 0.01,
+            "the pointer brought half the height and the gizmo did not follow: \
+             {at_full_height} became {at_half_height}"
+        );
     }
 }

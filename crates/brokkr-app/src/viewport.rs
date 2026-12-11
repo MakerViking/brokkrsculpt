@@ -143,6 +143,33 @@ impl Default for PaintView {
     }
 }
 
+/// What the last frame was drawn at: the window, the factor it was laid out
+/// with, and the room the 3D view was given.
+///
+/// **Only the render callback can know any of this.** The application never
+/// sees the window: iced owns it, and what reaches `update` is messages. But
+/// `prepare` is handed the window's physical size, the factor iced laid it
+/// out with and this widget's bounds on every frame, so it publishes them
+/// here, the way it publishes the adapter.
+///
+/// Two readers, for two different reasons. The diagnostics want `window` and
+/// `factor`, because a report about text being too small cannot be read
+/// without knowing how the display is scaled. The application wants
+/// `viewport`, because it sizes the gizmo in pixels and otherwise only learns
+/// the viewport's size from a pointer event -- which a window resized, or an
+/// interface rescaled, from the keyboard never sends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Surface {
+    /// The whole window, in physical pixels.
+    pub window: (u32, u32),
+    /// What iced laid the window out with: the system's own factor times the
+    /// interface scale.
+    pub factor: f32,
+    /// The 3D view's size, in layout pixels. The unit every pointer event
+    /// arrives in, so the two can be compared.
+    pub viewport: glam::Vec2,
+}
+
 /// The hand off between the application and the render callbacks.
 #[derive(Debug, Default)]
 pub struct SharedFrame {
@@ -166,6 +193,19 @@ pub struct SharedFrame {
     /// pipeline is built. The application cannot ask wgpu directly -- iced owns
     /// the adapter -- and it is the first thing a bug report needs.
     adapter: Mutex<Option<String>>,
+    /// What the last frame was drawn at, or `None` when that is not known:
+    /// before the first frame, and from [`SharedFrame::forget_surface`] until
+    /// the next. See [`Surface`].
+    surface: Mutex<Option<Surface>>,
+    /// The 3D view's size, held from the frame it CHANGED on until the
+    /// application takes it.
+    ///
+    /// A change and not the current value, and the difference is the point.
+    /// The application also learns the size from pointer events, and those
+    /// are the fresher source whenever there is one. A value it could read
+    /// every frame would overwrite a pointer's newer size with the size of a
+    /// frame drawn before it; a change that is reported once cannot.
+    viewport_change: Mutex<Option<glam::Vec2>>,
     /// The brush ring and the mirror planes, rebuilt by the application
     /// whenever something they depend on changes.
     overlay: Mutex<OverlayBatch>,
@@ -277,6 +317,54 @@ impl SharedFrame {
         if held.is_none() {
             *held = Some(summary);
         }
+    }
+
+    /// What the last frame was drawn at, for diagnostics. `None` until one
+    /// has been, and again after [`SharedFrame::forget_surface`].
+    pub fn surface(&self) -> Option<Surface> {
+        *self.surface.lock().expect("shared frame poisoned")
+    }
+
+    /// Record what this frame is being drawn at.
+    ///
+    /// Overwritten every frame, unlike the adapter: a window is resized and
+    /// moved between displays, and the diagnostics must describe the one the
+    /// user is looking at now.
+    ///
+    /// **It also notes when the 3D view's size is not what it was**, which
+    /// includes the first frame and the first after a forgetting. Compared
+    /// here and not by the application, because this is the only place both
+    /// the old size and the new one are ever on hand.
+    pub(crate) fn set_surface(&self, surface: Surface) {
+        let mut held = self.surface.lock().expect("shared frame poisoned");
+        if held.is_none_or(|previous| previous.viewport != surface.viewport) {
+            *self.viewport_change.lock().expect("shared frame poisoned") = Some(surface.viewport);
+        }
+        *held = Some(surface);
+    }
+
+    /// Declare the published surface out of date, until the next frame
+    /// replaces it.
+    ///
+    /// For the moment the interface scale changes. The factor on hand was
+    /// measured with the old scale, and the diagnostics recover the system's
+    /// own factor by dividing it by the CURRENT one -- so for the one frame
+    /// before `prepare` runs again they would report a system scale that
+    /// never existed. "Not known yet" is true, and that is not.
+    ///
+    /// Only the surface is cleared. A change still waiting to be taken stays,
+    /// and the next publication counts as a change whatever its size, because
+    /// there is nothing left to compare it with.
+    pub fn forget_surface(&self) {
+        *self.surface.lock().expect("shared frame poisoned") = None;
+    }
+
+    /// The 3D view's new size, if it has changed since this was last asked.
+    ///
+    /// A take, so each change is acted on once. See the field for why the
+    /// application is told about changes and is not given the value.
+    pub fn take_viewport_change(&self) -> Option<glam::Vec2> {
+        self.viewport_change.lock().expect("shared frame poisoned").take()
     }
 
     /// Ask the renderer to empty the pool before the next batch of uploads.
@@ -1056,6 +1144,14 @@ impl shader::Primitive for SculptPrimitive {
         // whole window rather than just this widget.
         let size = viewport.physical_size();
         pipeline.renderer.resize(device, size.width, size.height);
+        // Published from here because nothing else is ever told: see
+        // [`Surface`]. The factor is iced's own, the one this frame's layout
+        // and this frame's pointer positions were both divided by.
+        shared.set_surface(Surface {
+            window: (size.width, size.height),
+            factor: viewport.scale_factor(),
+            viewport: glam::Vec2::new(bounds.width, bounds.height),
+        });
 
         let camera = *shared.camera.lock().expect("shared frame poisoned");
         let mask = *shared.mask.lock().expect("shared frame poisoned");
@@ -1416,6 +1512,60 @@ mod tests {
 
         let recycled = shared.take_mesh();
         assert_eq!(recycled.vertices.capacity(), capacity, "the buffer was not reused");
+    }
+
+    /// The three rules the application's gizmo and the diagnostics rest on.
+    ///
+    /// * A change of the 3D view's size is reported ONCE. Reported every
+    ///   frame, it would overwrite a size a pointer event brought more
+    ///   recently with the size of an older frame.
+    /// * A frame at the same size reports nothing, whatever else about the
+    ///   window moved, so a still window costs the application nothing.
+    /// * After a forgetting the surface is unknown and the next publication
+    ///   is a change even at the SAME size. That is what makes the
+    ///   application look again after the interface scale changed.
+    #[test]
+    fn a_published_surface_reports_a_viewport_change_once_and_again_after_being_forgotten() {
+        let shared = SharedFrame::new();
+        assert_eq!(shared.surface(), None, "a surface was known before any frame");
+        assert_eq!(shared.take_viewport_change(), None, "a change was reported before any frame");
+
+        let first =
+            Surface { window: (1536, 1152), factor: 1.5, viewport: glam::Vec2::new(642.0, 682.0) };
+        shared.set_surface(first);
+        assert_eq!(shared.surface(), Some(first));
+        assert_eq!(
+            shared.take_viewport_change(),
+            Some(glam::Vec2::new(642.0, 682.0)),
+            "the first frame's size was not reported"
+        );
+        assert_eq!(shared.take_viewport_change(), None, "one change was reported twice");
+
+        // The window moved to another display: a new size and factor, and the
+        // same room for the 3D view.
+        let moved = Surface { window: (2048, 1536), factor: 2.0, ..first };
+        shared.set_surface(moved);
+        assert_eq!(shared.surface(), Some(moved), "the surface was not overwritten");
+        assert_eq!(
+            shared.take_viewport_change(),
+            None,
+            "a frame at the same viewport size was reported as a change"
+        );
+
+        let smaller = Surface { viewport: glam::Vec2::new(437.0, 426.0), ..moved };
+        shared.set_surface(smaller);
+        assert_eq!(shared.take_viewport_change(), Some(glam::Vec2::new(437.0, 426.0)));
+
+        shared.forget_surface();
+        assert_eq!(shared.surface(), None, "a forgotten surface was still reported");
+        assert_eq!(shared.take_viewport_change(), None, "forgetting was itself reported");
+        shared.set_surface(smaller);
+        assert_eq!(
+            shared.take_viewport_change(),
+            Some(glam::Vec2::new(437.0, 426.0)),
+            "the first frame after a forgetting was not reported, though nothing was known"
+        );
+        assert_eq!(shared.surface(), Some(smaller));
     }
 }
 
