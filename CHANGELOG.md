@@ -71,9 +71,10 @@ real hardware.
   contrast is low. That's true of the faintest text, and this build doesn't
   change it.
 
-  Nobody has seen any of this running on a screen yet, on any system. So far
-  it is checked by the test suite only. Windows is where the request came
-  from.
+  Driven on Linux (KDE Wayland, display scaling 1.5) at every step: the brush,
+  the move handles, the cube and the menus all land under the pointer, and
+  every dialog can still be reached at the largest size. Windows, where the
+  request came from, and macOS have not been tried on real hardware yet.
 
 - **Your own filaments in the exported 3MF.** A new **FILAMENT** section in the
   properties panel shows what is loaded in each of the printer's slots, and
