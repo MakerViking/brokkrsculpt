@@ -120,12 +120,38 @@ const MAX_STAMP_VOXELS: f32 = 1.0;
 const STAMP_FRACTION_OF_RADIUS: f32 = 0.25;
 
 /// Most pinch gathers material toward the stroke's line per stamp, in voxels,
-/// at full weight. A point closer to the line than this moves less, in
-/// proportion, so nothing is ever carried across it.
+/// at full weight. A point closer to the edge of [`PINCH_CORE_VOXELS`] than
+/// this moves less, in proportion, so nothing is ever carried into the core,
+/// let alone across the line.
 ///
 /// Kept under one voxel so the warped read stays inside the snapshot's padding,
 /// which [`Brush::read_reach`] sizes from this.
 const PINCH_PULL_VOXELS: f32 = 0.85;
+
+/// How close to the stroke's line pinch stops gathering, in voxels: the core
+/// it leaves alone on either side of the line.
+///
+/// Without it, a point nearer the line than the pull moved a fixed FRACTION of
+/// its distance each stamp, and fractions compound. A stroke stretched the
+/// field around the line by about `1 + weight` per stamp, a few passes by more
+/// than ten, and a ridge stroked along narrowed without limit until its crest
+/// was thinner than a voxel. The lattice cannot hold a feature that thin, so
+/// the crest then survived only where the line happened to pass through a
+/// column of samples: full height with the line on a lattice plane, two
+/// thirds of it half a voxel off. Any stroke that is not lattice aligned,
+/// which on a curved model is every stroke, sweeps the line through those
+/// positions, and the mesh drew the result as a beaded line along the crest.
+/// Measured on a 1 mm ridge at 30 degrees to the lattice, after four passes at
+/// the default strength: a crest rising and falling between 0.66 and 0.99 mm
+/// every 0.5 mm, the period of the lattice and not of the 0.75 mm stamps.
+///
+/// One voxel either side is the narrowest core that always holds a sample on
+/// each side of the line, wherever it falls, so what is left of the crest is
+/// always on the lattice. Half a voxel was measured and still beaded, by a
+/// quarter as much. The cost is how narrow a ridge can get: four default
+/// passes took that ridge from 1.00 to about 0.6 to 0.7 mm, where they took it
+/// to 0.3 to 0.4 mm before.
+const PINCH_CORE_VOXELS: f32 = 1.0;
 
 /// Fraction of the fold threshold a whole Move gesture is allowed to use.
 ///
@@ -1512,18 +1538,25 @@ impl Brush {
                         if let Some(along) = along_stroke {
                             to_line -= along * to_line.dot(along);
                         }
+                        // A step never longer than the distance to the edge of
+                        // the core around the line, so nothing is carried into
+                        // it, let alone across the line: material that crossed
+                        // would fold through the axis. Scaling the whole capped
+                        // step by `weight`, rather than capping `weight * pull`,
+                        // keeps the warp invertible right up to the core instead
+                        // of collapsing a strip onto its edge.
+                        //
+                        // The core itself is left alone, which is what keeps a
+                        // crest from being gathered thinner than the lattice can
+                        // hold. See `PINCH_CORE_VOXELS`. It also covers the
+                        // point ON the line, so `distance` is never zero below.
                         let distance = to_line.length();
-                        if distance <= 0.0 {
+                        let gather = (distance - PINCH_CORE_VOXELS * voxel_size)
+                            .clamp(0.0, PINCH_PULL_VOXELS * voxel_size);
+                        if gather <= 0.0 {
                             return value;
                         }
-                        // A step never longer than the distance to the line, so
-                        // nothing is carried across it: material that crossed
-                        // would fold through the axis. Scaling the whole
-                        // capped step by `weight`, rather than capping
-                        // `weight * pull`, keeps the warp invertible right up to
-                        // the line instead of collapsing a strip onto it.
-                        let reach = (PINCH_PULL_VOXELS * voxel_size / distance).min(1.0);
-                        let step = to_line * (weight * reach);
+                        let step = to_line * (weight * gather / distance);
                         let read = match direction {
                             BrushDirection::Add => position - step,
                             BrushDirection::Subtract => position + step,
@@ -5913,6 +5946,67 @@ mod stroke_tests {
             (top_after - top_before).abs() <= 0.05,
             "pinch moved the ridge's top from {top_before} mm to {top_after} mm"
         );
+    }
+
+    /// Pinch keeps the crest of a ridge level along the stroke, wherever the
+    /// stroke's line falls between voxels.
+    ///
+    /// The ridge runs at 30 degrees to the lattice, so along it the line sweeps
+    /// through every sub-voxel position, once every 0.5 mm. That is what a
+    /// stroke drawn by hand does, and on a curved model every stroke does it.
+    /// The straight ridge the test above uses lies ON a lattice plane, which is
+    /// the one placement that cannot show this.
+    ///
+    /// Measured before the fix, after four passes at the default strength: the
+    /// crest rose and fell between 0.66 and 0.99 mm with a 0.5 mm period, the
+    /// lattice's and not the 0.75 mm stamp spacing's, and the mesh drew it as a
+    /// beaded line. Each stamp gathered everything within the pull of the line
+    /// by a fixed FRACTION of its distance, and fractions compound, so the
+    /// crest narrowed without limit until it was thinner than a voxel and only
+    /// survived where the line happened to pass through a column of samples.
+    /// The same ridge along Z kept a 1.00 mm crest with its line on the lattice
+    /// and 0.60 mm with it half a voxel off. Since the fix the crest varies by
+    /// 0.016 mm along this one, which is what the untouched ridge does.
+    #[test]
+    fn four_passes_of_pinch_leave_a_level_crest_on_a_ridge_crossing_the_lattice() {
+        let along = Vec3::new(0.5, 0.0, 3.0_f32.sqrt() * 0.5);
+        let across = Vec3::Y.cross(along);
+        // Off the origin a little, so no lattice point is special.
+        let origin = Vec3::new(0.03, 0.0, 0.0);
+        let mut volume = ridges(&[(origin, along)]);
+        let brush = Brush {
+            kind: BrushKind::Pinch,
+            radius: 3.0,
+            strength: BrushKind::Pinch.default_strength(),
+            ..Brush::default()
+        };
+        for _ in 0..4 {
+            pass(&mut volume, &brush, BrushDirection::Add, Symmetry::OFF, 34, |t| {
+                (origin + along * (10.0 * t - 5.0) + Vec3::Y * 5.0, -Vec3::Y)
+            });
+        }
+        // The highest point across the ridge, every 0.02 mm along 3 mm of its
+        // middle: six periods of the lattice and four stamp spacings.
+        let crest: Vec<f32> = (0..=150)
+            .map(|step| {
+                let at = origin + along * (step as f32 * 0.02 - 1.5);
+                (-40..=40)
+                    .filter_map(|offset| {
+                        let eye = at + across * (offset as f32 * 0.01) + Vec3::Y * 5.0;
+                        raycast(&volume, eye, -Vec3::Y, 20.0).map(|hit| hit.position.y)
+                    })
+                    .fold(f32::MIN, f32::max)
+            })
+            .collect();
+        let lowest = crest.iter().copied().fold(f32::MAX, f32::min);
+        let highest = crest.iter().copied().fold(f32::MIN, f32::max);
+        // A fifth of a voxel. The untouched ridge varies by 0.016 mm here,
+        // which is the lattice's own rounding of a round top.
+        assert!(
+            highest - lowest <= 0.05,
+            "the crest runs from {lowest} to {highest} mm along the stroke"
+        );
+        assert!(lowest >= 0.9, "pinch wore the crest down to {lowest} mm");
     }
 
     /// The inverted stroke is the opposite: it spreads the ridge.

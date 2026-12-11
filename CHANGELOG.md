@@ -63,6 +63,13 @@ ridge drawn along gets narrower and keeps its height, a crease gets sharper,
 and nothing is ever carried across the line. Inverted, it spreads them. With
 symmetry on, the mirrored stroke pinches its mirrored ridge just as hard.
 
+Pinch also stops short of the line by one voxel on each side. Gathering right
+up to it squeezed a ridge's crest thinner than the model's voxels can hold,
+and after a few passes the crest broke up into a beaded, dotted line wherever
+the stroke ran at an angle to the grid, which on a curved model is
+everywhere. The crest now stays level along the stroke. The price is that a
+ridge stops narrowing at about two voxels across.
+
 ### Fixed: models tore apart in the macOS viewport
 
 On a Mac, a model of more than about 65,000 vertices -- which is nearly every
