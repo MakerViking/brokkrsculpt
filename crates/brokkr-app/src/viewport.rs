@@ -708,10 +708,12 @@ const RADIUS_STEP: f32 = 1.15;
 /// panel are about to claim.
 pub(crate) fn shortcut(character: &str, command: bool, shift: bool, alt: bool) -> Option<Message> {
     if command || alt {
-        // The only chorded shortcuts. Anything else with control or alt held
-        // belongs to the toolkit, to the window manager, or to a shortcut this
-        // application has not defined yet -- and must not fall through to the
-        // bare-key table below.
+        // The only chorded shortcuts: the body list's comma and `g`, undo and
+        // redo on `z`, and the interface scale on `+`, `=`, `-` and `0`.
+        // Anything else with control or alt held belongs to the toolkit, to
+        // the window manager, or to a shortcut this application has not
+        // defined yet -- and must not fall through to the bare-key table
+        // below.
         if command && character == "," {
             // Photoshop's own pair, one level up: ctrl+comma hides the layer
             // you are on, and the alt form is the "show me everything again"
@@ -732,6 +734,31 @@ pub(crate) fn shortcut(character: &str, command: bool, shift: bool, alt: bool) -
             // ctrl+shift+G spell nothing at all, which is the bug this reads
             // as a typo.
             return Some(if shift { Message::BodyUngrouped } else { Message::BodyGrouped });
+        }
+        if command && !alt {
+            // The interface scale, on the chords every browser and editor
+            // already uses for it.
+            //
+            // **Shift is ignored**, because whether `+` needs it is the
+            // layout's business and not the user's intent: on a US keyboard
+            // `+` is shift and `=`, which is why `=` is accepted as "larger"
+            // too, and on a Nordic one `+` is a key of its own. Reading shift
+            // here would make one of those two people hold a different chord
+            // from the one printed on the screen.
+            //
+            // **Alt must be up**, and not only to leave `ctrl+alt` free. On
+            // Windows AltGr IS control and alt together, so on any layout that
+            // types a character with AltGr and one of these keys, claiming the
+            // chord would turn typing into resizing the interface.
+            let step = match character {
+                "+" | "=" => Some(crate::interface::ScaleStep::Larger),
+                "-" => Some(crate::interface::ScaleStep::Smaller),
+                "0" => Some(crate::interface::ScaleStep::Reset),
+                _ => None,
+            };
+            if let Some(step) = step {
+                return Some(Message::InterfaceScaleStepped(step));
+            }
         }
         let undo_chord = command && !alt && character.eq_ignore_ascii_case("z");
         return undo_chord.then_some(if shift { Message::Redo } else { Message::Undo });
@@ -2078,8 +2105,10 @@ mod shortcut_tests {
     fn keys_that_mean_nothing_are_left_for_the_toolkit() {
         assert!(press("q").is_none());
         assert!(press("").is_none());
-        // Every other control chord belongs to the toolkit or the window
-        // manager, so claiming it here would steal it.
+        // Every control chord but the few this application defines -- the
+        // comma, `g`, `z` and the interface scale's `+`, `=`, `-` and `0` --
+        // belongs to the toolkit or the window manager, so claiming it here
+        // would steal it.
         assert!(control("s").is_none());
         assert!(control("x").is_none(), "ctrl x is not a mirror toggle");
         assert!(control("1").is_none());
@@ -2121,5 +2150,54 @@ mod shortcut_tests {
         // second spelling of either.
         assert!(press("g").is_none(), "bare g was claimed");
         assert!(shortcut("g", true, false, true).is_none(), "ctrl alt g is not group");
+    }
+
+    /// The four characters, each with and without shift, because which of
+    /// them needs shift is the keyboard's business: `+` is shift and `=` on a
+    /// US layout and a key of its own on a Nordic one.
+    #[test]
+    fn control_plus_equals_minus_and_zero_step_the_interface_scale() {
+        use crate::interface::ScaleStep;
+        for (character, step) in [
+            ("+", ScaleStep::Larger),
+            ("=", ScaleStep::Larger),
+            ("-", ScaleStep::Smaller),
+            ("0", ScaleStep::Reset),
+        ] {
+            for shift in [false, true] {
+                let decoded = shortcut(character, true, shift, false);
+                assert!(
+                    matches!(decoded, Some(Message::InterfaceScaleStepped(got)) if got == step),
+                    "ctrl {character} with shift {shift} decoded to {decoded:?}, not {step:?}"
+                );
+            }
+        }
+    }
+
+    /// Bare, the same four keys stay free: a sculptor's hand rests on the
+    /// keyboard, and a stray `-` must not resize the interface. With AltGr --
+    /// which Windows reports as control and alt together -- they are somebody
+    /// typing.
+    #[test]
+    fn the_bare_keys_and_the_altgr_chord_do_not_step_it() {
+        for character in ["+", "=", "-", "0"] {
+            assert!(press(character).is_none(), "bare {character} was claimed");
+            assert!(
+                shortcut(character, false, true, false).is_none(),
+                "shift {character} was claimed"
+            );
+            assert!(
+                shortcut(character, true, false, true).is_none(),
+                "ctrl alt {character} stepped the scale, which is AltGr on Windows"
+            );
+            assert!(
+                shortcut(character, false, false, true).is_none(),
+                "alt {character} was claimed"
+            );
+        }
+
+        // The control, without which every assertion above passes on a
+        // function that always returns None.
+        assert!(control("-").is_some());
     }
 }

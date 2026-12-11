@@ -336,8 +336,20 @@ pub enum Message {
     /// A press that spells nothing is still sent, and dropped there. The
     /// alternative, filtering in the subscription, would mean two places that
     /// know which keys exist.
+    ///
+    /// **Two spellings of the one press.** `key` is the press as the layout
+    /// spells it with no modifier applied
+    /// (`iced_winit-0.14.0/src/conversion.rs:239`), and it is what the shortcut
+    /// table is written against. `modified_key` is the same press with shift
+    /// and the layout applied (`:275`), carried so that a chord whose
+    /// character only exists shifted can still be spelt: on a Swiss keyboard
+    /// `+` is shift and `1`, so `ctrl +` arrives here as `1` with `+` beside
+    /// it, and from `key` alone it would mean nothing. The number pad needs it
+    /// too. Its `0` arrives as `Insert`, because the unmodified spelling is
+    /// asked for as though NumLock were off.
     KeyPressed {
         key: iced::keyboard::Key,
+        modified_key: iced::keyboard::Key,
         modifiers: iced::keyboard::Modifiers,
     },
     /// A left press that no widget in the tree wanted. **Nothing acts on it;
@@ -482,6 +494,14 @@ pub enum Message {
     /// a preference that only lands when the dialog is dismissed the right way
     /// is one that silently forgets.
     WelcomeOnStartupSet(bool),
+    /// Make the whole interface one step larger or smaller, or put it back.
+    ///
+    /// One message for all three routes -- the chords, the pair of buttons on
+    /// the welcome screen and the same pair in the Help menu -- so that there
+    /// is one handler and one set of refusals. It carries a direction and
+    /// never a value: see [`crate::interface::ScaleStep`]. Written through to
+    /// `interface.conf` at once, for the reason the tick above is.
+    InterfaceScaleStepped(crate::interface::ScaleStep),
     /// Import a mesh: ask for a file, then read and voxelise whatever came back.
     ImportRequested,
     ImportChosen(Option<std::path::PathBuf>),

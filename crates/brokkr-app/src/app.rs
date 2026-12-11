@@ -698,6 +698,19 @@ pub struct Brokkr {
     /// file. Every other setting in this application is loaded once into state
     /// the same way -- see `recent` above and `spacemouse.config`.
     welcome_on_startup: bool,
+    /// How much larger than the system's own scaling the whole interface is
+    /// drawn. See [`crate::interface`].
+    ///
+    /// Held in state for the reason `welcome_on_startup` is, and more so:
+    /// iced asks for it through [`Brokkr::scale_factor`] after every batch of
+    /// messages, which with a frame tick running is every frame.
+    ///
+    /// **Changed in exactly one place, `step_interface_scale`.** Positions
+    /// measured in layout pixels are scattered through this struct -- the
+    /// cursor, a drag's origin, where a menu opened -- and every one of them
+    /// means something else the moment this number changes. One writer is
+    /// what makes it possible to say which of them are dealt with.
+    interface_scale: crate::interface::Scale,
     /// The filament loaded in each of the printer's slots. See
     /// [`crate::palette`] for why this is machine state rather than part of the
     /// document: a sculpt stores a slot NUMBER, and which filament that is
@@ -1636,9 +1649,12 @@ fn key_event(
         return None;
     }
     match event {
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-            Some(Message::KeyPressed { key, modifiers })
-        }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            modifiers,
+            ..
+        }) => Some(Message::KeyPressed { key, modified_key, modifiers }),
         // An ignored LEFT press is a blur, and nothing else in the application
         // can see one. Left only, because that is the button `text_input`
         // blurs on.
@@ -1787,6 +1803,24 @@ fn keeps_the_rename_open(message: &Message) -> bool {
     }
 }
 
+/// Whether a message a key decoded to may act while a modal card is up.
+///
+/// **One message, and the list is meant to stay that short.** The keyboard
+/// guard in `Brokkr::on_key` exists because everything a shortcut reaches
+/// edits the document or the tool behind a card that is asking about it. The
+/// interface scale does neither, and it is the one shortcut that has to work
+/// THERE: the first thing a first run shows is the welcome card, and somebody
+/// who cannot read it cannot be asked to dismiss it before making it legible.
+/// The same goes for the bug report, which Escape deliberately does not close.
+///
+/// Asked of the decoded message and not of the key, so the guard goes on
+/// deciding by what a press would DO. A new chord for the same message passes
+/// without anyone remembering to add it here, and a new meaning for an old key
+/// does not.
+fn passes_a_modal(message: &Message) -> bool {
+    matches!(message, Message::InterfaceScaleStepped(_))
+}
+
 impl Brokkr {
     /// The application, and whatever it must do before the first frame.
     ///
@@ -1819,6 +1853,12 @@ impl Brokkr {
         // the developer's own `filaments.conf` would assert against whatever
         // happens to be loaded in their printer.
         app.palette = crate::palette::Palette::load();
+        // And the interface scale, for that reason a fourth time: a suite that
+        // read the developer's own `interface.conf` would build every window
+        // of every test at whatever size they find comfortable. `main` has
+        // already read the same file through the same loader, to size the
+        // window before this state existed.
+        app.interface_scale = crate::interface::load();
         // The screen is up, so its articles are wanted. The only other place
         // that raises it, `Message::WelcomeOpened`, asks for them too.
         let mut boot =
@@ -2056,6 +2096,7 @@ impl Brokkr {
             gizmo_baked: None,
             welcome: false,
             welcome_on_startup: true,
+            interface_scale: crate::interface::Scale::DEFAULT,
             palette: crate::palette::Palette::default(),
             feed: crate::articles::Feed::default(),
             account: None,
@@ -2206,6 +2247,21 @@ impl Brokkr {
     pub fn title(&self) -> String {
         let star = if self.unsaved { "*" } else { "" };
         format!("{}{star} — BrokkrSculpt", self.document_name())
+    }
+
+    /// The interface scale, as the factor iced multiplies the system's by.
+    ///
+    /// iced reads this after every batch of messages and lays the window out
+    /// again when it differs from the last answer
+    /// (`iced_winit-0.14.0/src/window/state.rs:207-216`), so changing
+    /// `interface_scale` in `update` is the whole of applying it: there is no
+    /// task to run and nothing to tell the window.
+    ///
+    /// Always finite and at least one. [`crate::interface::Scale`] cannot hold
+    /// anything else, and that guarantee is made there, where the file is
+    /// read, so that this stays a field access.
+    pub fn scale_factor(&self) -> f32 {
+        self.interface_scale.factor()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -8794,6 +8850,7 @@ impl Brokkr {
     fn on_key(
         &mut self,
         key: iced::keyboard::Key,
+        modified_key: iced::keyboard::Key,
         modifiers: iced::keyboard::Modifiers,
     ) -> Task<Message> {
         match key {
@@ -8814,27 +8871,148 @@ impl Brokkr {
                 }
                 self.update(Message::MenuClosed)
             }
-            iced::keyboard::Key::Character(character) => {
+            // Every other key, and that includes the named ones. A named key
+            // spells nothing by itself, but the number pad's `0` arrives as
+            // one: unshifted it is `Insert` on Linux
+            // (`winit-0.30.13/src/platform_impl/linux/common/xkb/keymap.rs:535`,
+            // reached through the level-0 lookup at `xkb/mod.rs:291-295`) and
+            // on Windows, where the unmodified key is asked for as though
+            // NumLock were off (`platform_impl/windows/keyboard.rs:551-554`).
+            // Only its second spelling says `0`, so an arm that dropped named
+            // keys before looking at it would make `ctrl 0` on the number pad
+            // dead.
+            key => {
+                // What one spelling of the press means. `shortcut` is a pure
+                // decode, so asking it costs nothing and changes nothing --
+                // which is what lets it run BEFORE the guard below, and the
+                // guard needs its answer.
+                let spelt = |key: &iced::keyboard::Key| match key {
+                    iced::keyboard::Key::Character(character) => crate::viewport::shortcut(
+                        character.as_str(),
+                        modifiers.command(),
+                        modifiers.shift(),
+                        modifiers.alt(),
+                    ),
+                    _ => None,
+                };
+                // The unshifted spelling first, which is the only one there
+                // used to be, so every press that meant something still means
+                // the same thing. The second spelling is tried only when the
+                // first spelt nothing AND command is held: a chord whose
+                // character needs shift on this layout -- `+` on a Swiss
+                // keyboard is shift and `1`, `0` on a French one is shift and
+                // `à` -- can then still be spelt.
+                //
+                // **Never for a bare key.** On that French keyboard shift and
+                // `&` types `1`, and it must not select the first brush: the
+                // bare-key table is written against unshifted keys, and a
+                // second route into it would give every shifted character a
+                // meaning nobody chose.
+                let mut decoded = spelt(&key);
+                if decoded.is_none() && modifiers.command() {
+                    decoded = spelt(&modified_key);
+                }
+                let Some(message) = decoded else {
+                    return Task::none();
+                };
                 // THE keyboard modal guard. Everything a shortcut can reach --
                 // undo, the mirror planes, the brush numbers -- edits the
                 // document or the tool behind a card that is asking about it.
-                if self.modal_open() {
+                // Everything but one: see `passes_a_modal`.
+                if self.modal_open() && !passes_a_modal(&message) {
                     return Task::none();
                 }
-                let Some(message) = crate::viewport::shortcut(
-                    character.as_str(),
-                    modifiers.command(),
-                    modifiers.shift(),
-                    modifiers.alt(),
-                ) else {
-                    return Task::none();
-                };
                 // One level of recursion and never more: `shortcut` returns
                 // ordinary messages and cannot return another `KeyPressed`.
                 self.update(message)
             }
-            iced::keyboard::Key::Named(_) | iced::keyboard::Key::Unidentified => Task::none(),
         }
+    }
+
+    /// Change the interface scale by one step, or say why not.
+    ///
+    /// **The only place `interface_scale` is written after startup**, and the
+    /// reason there is only one: a change of scale changes what a layout pixel
+    /// IS, and this struct is full of positions measured in them.
+    ///
+    /// # Refused while a gesture is held
+    ///
+    /// A viewport drag keeps the pixel it started from (`Drag::origin`, and
+    /// the whole of `cut_path` for a cut), a held `s` or `u` keeps
+    /// `Sizing::from_pixel`, and each measures every later pointer event
+    /// against it. Rescale the layout between the two and a gizmo drag bakes a
+    /// transform nobody made, a cut removes a region nobody drew and the brush
+    /// jumps to a size nobody chose. There is no conversion to apply instead:
+    /// these positions are local to the viewport, and carrying one across
+    /// needs the viewport's own origin in the window, which is not known
+    /// here. So the step is refused and the status line says what to let go
+    /// of.
+    ///
+    /// A held timeline key is refused with them. It holds an index and a
+    /// fraction, not pixels, so it would survive; it is on the list because
+    /// "not while something is held" is a rule somebody can predict, and "not
+    /// while some things are held" is not.
+    ///
+    /// # But never under a modal card
+    ///
+    /// `on_pointer` returns early while a card is up, so a release that
+    /// arrives then never ends the gesture it belongs to: a `drag` or a
+    /// `sizing` still recorded as live under a card is stale by construction.
+    /// Refusing on it would lock the scale for as long as the card is up, and
+    /// the cards are exactly where the scale chords have to work -- the
+    /// welcome screen a first run opens on, and the bug report that Escape
+    /// does not close.
+    ///
+    /// # What an accepted change forgets
+    ///
+    /// Everything remembered in the old scale's pixels and nothing else:
+    ///
+    /// * `cursor`, which is cleared and not rescaled for the reason given
+    ///   above. Every reader of it already copes with `None`, and the next
+    ///   pointer event supplies a true one;
+    /// * `hover` and `hover_body`, which were picked through that cursor, and
+    ///   the ring drawn from them;
+    /// * `menu` and `cube_menu`, which are anchored at a pixel. Left up, each
+    ///   would jump away from the press that opened it;
+    /// * `cube_hover`, which lights the part of the cube that was under the
+    ///   old cursor;
+    /// * `sizing`, which can only still be set here under a card, where it is
+    ///   stale. Clearing it is all that `SizingEnded` does.
+    ///
+    /// **`top_menu` is deliberately kept.** It is which menu is open and not
+    /// where, so there is nothing in it to go stale -- and the Help menu holds
+    /// the buttons that send this message. Closing it on every press would
+    /// make each step a reopen.
+    fn step_interface_scale(&mut self, step: crate::interface::ScaleStep) {
+        let held =
+            self.drag.is_some() || self.sizing.is_some() || self.timeline.dragged_key().is_some();
+        if held && !self.modal_open() {
+            self.status = crate::interface::REFUSED.to_string();
+            return;
+        }
+        let Some(next) = self.interface_scale.stepped(step) else {
+            self.status = crate::interface::said_at_the_end(self.interface_scale);
+            return;
+        };
+        if next == self.interface_scale {
+            // A reset at the default. Nothing changed, so nothing is forgotten
+            // and nothing is written, but it is answered: a chord that does
+            // nothing visible reads as a chord that is not bound.
+            self.status = crate::interface::said(next, &Ok(()));
+            return;
+        }
+        self.interface_scale = next;
+        self.cursor = None;
+        self.hover = None;
+        self.hover_body = None;
+        self.menu = None;
+        self.cube_menu = None;
+        if self.cube_hover.take().is_some() {
+            self.refresh_cube();
+        }
+        self.sizing = None;
+        self.refresh_overlay();
+        self.status = crate::interface::said(next, &crate::interface::save(next));
     }
 
     fn on_pointer(&mut self, event: PointerEvent) {
@@ -9587,6 +9765,7 @@ impl Brokkr {
                 self.welcome_on_startup = show;
                 crate::welcome::set_on_startup(show);
             }
+            Message::InterfaceScaleStepped(step) => self.step_interface_scale(step),
             Message::SignInRequested => {
                 // Guarded rather than merely disabled in the view: a second
                 // press would bind a second listener and open a second tab,
@@ -9810,7 +9989,9 @@ impl Brokkr {
                     Err(why) => format!("could not send the report: {why}"),
                 };
             }
-            Message::KeyPressed { key, modifiers } => return self.on_key(key, modifiers),
+            Message::KeyPressed { key, modified_key, modifiers } => {
+                return self.on_key(key, modified_key, modifiers);
+            }
             // **Deliberately empty, and it must stay empty.** The work this
             // message does happens before `dispatch` is called at all: it is
             // not on `keeps_the_rename_open`'s list, so `Brokkr::update`
@@ -11422,21 +11603,37 @@ mod tests {
     }
 
     /// The other half: an event nobody claimed becomes a `KeyPressed` carrying
-    /// exactly the key and modifiers that arrived. `on_key` decodes from those
-    /// two fields alone, so anything lost here is a shortcut that cannot fire
-    /// -- dropping the modifiers would turn every `ctrl+z` into a bare `z`.
+    /// exactly the key, its shifted spelling and the modifiers that arrived.
+    /// `on_key` decodes from those three fields alone, so anything lost here
+    /// is a shortcut that cannot fire -- dropping the modifiers would turn
+    /// every `ctrl+z` into a bare `z`.
+    ///
+    /// The two spellings are made to DIFFER, as they do on a real shifted
+    /// press, because the mistake worth catching is the cheap one: forwarding
+    /// `key` twice compiles, passes every test that presses an unshifted key,
+    /// and leaves `ctrl +` dead on every layout where `+` needs shift.
     #[test]
     fn an_ignored_key_press_is_forwarded_with_its_key_and_modifiers_intact() {
         let mut modifiers = command();
         modifiers.insert(iced::keyboard::Modifiers::SHIFT);
-        let pressed = key_window_event("z", modifiers);
+        let mut pressed = key_window_event("z", modifiers);
+        if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { modified_key, .. }) =
+            &mut pressed
+        {
+            *modified_key = iced::keyboard::Key::Character("Z".into());
+        }
 
         let message = key_event(pressed, iced::event::Status::Ignored, iced::window::Id::unique());
 
-        let Some(Message::KeyPressed { key, modifiers: forwarded }) = message else {
+        let Some(Message::KeyPressed { key, modified_key, modifiers: forwarded }) = message else {
             panic!("an ignored key press produced {message:?} rather than a KeyPressed");
         };
         assert_eq!(key, iced::keyboard::Key::Character("z".into()));
+        assert_eq!(
+            modified_key,
+            iced::keyboard::Key::Character("Z".into()),
+            "the shifted spelling was not forwarded as it arrived"
+        );
         assert!(forwarded.command(), "the command modifier was dropped");
         assert!(forwarded.shift(), "the shift modifier was dropped");
     }
@@ -11545,6 +11742,7 @@ mod tests {
             app,
             Message::KeyPressed {
                 key: iced::keyboard::Key::Character(character.into()),
+                modified_key: iced::keyboard::Key::Character(character.into()),
                 modifiers,
             },
         );
@@ -11890,6 +12088,7 @@ mod tests {
             &mut app,
             Message::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 modifiers: bare(),
             },
         );
@@ -11924,6 +12123,11 @@ mod tests {
     /// Every other shortcut, on every modal. The brush and the mirror planes
     /// are not the document, but changing them behind a card the user is
     /// reading is the same surprise, and `1`-`6` did exactly that.
+    ///
+    /// One shortcut is exempt, and only one: the interface scale, which
+    /// touches neither the document nor the tool and has to work over a card
+    /// somebody cannot read. It is pinned, with this guard as its control, by
+    /// `the_scale_keys_pass_every_modal_card_and_nothing_else_does`.
     #[test]
     fn no_shortcut_fires_while_any_modal_card_is_up() {
         fn check(what: &str, raise: impl FnOnce(&mut Brokkr)) {
@@ -11981,12 +12185,392 @@ mod tests {
             &mut app,
             Message::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 modifiers: bare(),
             },
         );
 
         assert!(app.confirm.is_none(), "escape was swallowed by the modal guard");
         assert!(app.unsaved, "escape discarded the work it was asking about");
+    }
+
+    // --- the interface scale ---------------------------------------------------
+
+    /// Press a key whose two spellings differ, which is what a shifted key and
+    /// a number-pad key both are. The `key` helper above cannot say that: it
+    /// spells both the same.
+    fn key_spelt(
+        app: &mut Brokkr,
+        key: iced::keyboard::Key,
+        modified_key: &str,
+        modifiers: iced::keyboard::Modifiers,
+    ) {
+        let modified_key = iced::keyboard::Key::Character(modified_key.into());
+        update(app, Message::KeyPressed { key, modified_key, modifiers });
+    }
+
+    /// The whole walk, through the real key path: up the table on both
+    /// spellings of "larger", off the top, down, and home. Every sentence the
+    /// status line can end on is here whole, because they are what somebody
+    /// holding the chord actually reads.
+    ///
+    /// The factors are written out and not read back from the table. They are
+    /// what iced is handed, and "whatever the table says" would pass on a
+    /// table with a zero in it.
+    #[test]
+    fn the_interface_scale_steps_from_the_keyboard_and_says_so() {
+        let mut app = app();
+        assert_eq!(app.scale_factor(), 1.0);
+
+        // Already at the bottom. Said, and not silently ignored.
+        key(&mut app, "-", command());
+        assert_eq!(app.scale_factor(), 1.0, "smaller went below the default");
+        assert_eq!(app.status, "interface scale 100% — that is the smallest");
+
+        // A reset with nothing to reset still answers.
+        key(&mut app, "0", command());
+        assert_eq!(app.scale_factor(), 1.0);
+        assert_eq!(app.status, "interface scale 100%");
+
+        for (character, factor, said) in [
+            ("+", 1.25, "interface scale 125%"),
+            ("=", 1.5, "interface scale 150%"),
+            ("+", 1.75, "interface scale 175%"),
+            ("=", 2.0, "interface scale 200%"),
+        ] {
+            key(&mut app, character, command());
+            assert_eq!(app.scale_factor(), factor, "ctrl {character} did not arrive at {said}");
+            assert_eq!(app.status, said);
+        }
+
+        // A held chord keeps arriving once the table has run out.
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 2.0, "larger went past the top of the table");
+        assert_eq!(app.status, "interface scale 200% — that is the largest");
+
+        key(&mut app, "-", command());
+        assert_eq!(app.scale_factor(), 1.75);
+        assert_eq!(app.status, "interface scale 175%");
+
+        // Bare, the same keys are nobody's: the hand that sculpts rests on the
+        // keyboard.
+        for character in ["+", "=", "-", "0"] {
+            key(&mut app, character, bare());
+            assert_eq!(app.scale_factor(), 1.75, "a bare {character} changed the scale");
+        }
+
+        key(&mut app, "0", command());
+        assert_eq!(app.scale_factor(), 1.0, "reset did not come home from 175%");
+        assert_eq!(app.status, "interface scale 100%");
+    }
+
+    /// The presses that only the second spelling can read.
+    ///
+    /// * Swiss: `+` is shift and `1`, so `ctrl +` arrives as `1` with `+`
+    ///   beside it.
+    /// * The number pad: its `0` arrives as `Insert`, a named key, with `0`
+    ///   beside it.
+    ///
+    /// And the two that pin what the second spelling must NOT do. German `=`
+    /// is shift and `0`, so that press arrives as `0` with `=` beside it and
+    /// has to stay a reset: the unshifted spelling wins. And a bare press is
+    /// never read twice, or shift and `&` on a French keyboard, which types
+    /// `1`, would select the first brush.
+    #[test]
+    fn a_chord_spelt_only_with_shift_or_on_the_number_pad_still_steps_the_scale() {
+        let character = |text: &str| iced::keyboard::Key::Character(text.into());
+        let insert = || iced::keyboard::Key::Named(iced::keyboard::key::Named::Insert);
+        let mut shifted_command = command();
+        shifted_command.insert(iced::keyboard::Modifiers::SHIFT);
+
+        let mut app = app();
+        key_spelt(&mut app, character("1"), "+", shifted_command);
+        assert_eq!(app.scale_factor(), 1.25, "ctrl shift 1, a Swiss ctrl +, did nothing");
+
+        // Without command the number pad's zero is not a chord at all.
+        key_spelt(&mut app, insert(), "0", bare());
+        assert_eq!(app.scale_factor(), 1.25, "a bare number-pad 0 reset the scale");
+        key_spelt(&mut app, insert(), "0", command());
+        assert_eq!(app.scale_factor(), 1.0, "ctrl and the number pad's 0 did not reset");
+
+        // From 125%, so the two readings of this press end in different
+        // places: a reset is 100% and "larger" would be 150%.
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.25);
+        key_spelt(&mut app, character("0"), "=", shifted_command);
+        assert_eq!(app.scale_factor(), 1.0, "the shifted spelling outranked the unshifted one");
+
+        // The control for the bare case. Brush 2 first, so that "still brush
+        // 2" is a finding and not the state the application started in.
+        key(&mut app, "2", bare());
+        assert_eq!(app.brush.kind, BrushKind::ALL[1], "the fixture did not select brush 2");
+        key_spelt(&mut app, character("&"), "1", iced::keyboard::Modifiers::SHIFT);
+        assert_eq!(
+            app.brush.kind,
+            BrushKind::ALL[1],
+            "a bare key was read by its shifted spelling and selected brush 1"
+        );
+        key(&mut app, "1", bare());
+        assert_eq!(app.brush.kind, BrushKind::ALL[0], "an honest 1 no longer selects brush 1");
+    }
+
+    /// **The one exemption from the keyboard modal guard, on every card it has
+    /// to work over** -- and the guard still standing for everything else,
+    /// which is the half that would go unnoticed.
+    ///
+    /// The welcome card is the one that matters most: it is the first thing a
+    /// first run shows, and somebody who cannot read it cannot be told to
+    /// close it first. The bug report is the one with no other way out, since
+    /// Escape deliberately leaves it up.
+    #[test]
+    fn the_scale_keys_pass_every_modal_card_and_nothing_else_does() {
+        fn check(what: &str, raise: impl FnOnce(&mut Brokkr)) {
+            let mut app = app_with_unsaved_work();
+            raise(&mut app);
+            assert!(app.modal_open(), "{what} did not count as a modal");
+            let front = app.camera.eye().normalize() * MODEL_RADIUS_MM;
+            let sculpted = app.doc.active_volume().sample_world(front);
+            let undoable = app.history.can_undo();
+
+            key(&mut app, "+", command());
+            assert_eq!(app.scale_factor(), 1.25, "ctrl + did not pass {what}");
+            key(&mut app, "=", command());
+            assert_eq!(app.scale_factor(), 1.5, "ctrl = did not pass {what}");
+            key(&mut app, "-", command());
+            assert_eq!(app.scale_factor(), 1.25, "ctrl - did not pass {what}");
+            key(&mut app, "0", command());
+            assert_eq!(app.scale_factor(), 1.0, "ctrl 0 did not pass {what}");
+            assert!(app.modal_open(), "a scale key dismissed {what}");
+
+            // The controls: the guard is still a guard.
+            key(&mut app, "x", bare());
+            key(&mut app, "z", command());
+            assert!(!app.symmetry.axis(MirrorAxis::X), "x flipped a mirror plane behind {what}");
+            assert_eq!(
+                app.doc.active_volume().sample_world(front),
+                sculpted,
+                "ctrl+Z changed the model behind {what}"
+            );
+            assert_eq!(app.history.can_undo(), undoable, "ctrl+Z moved the history behind {what}");
+        }
+
+        check("the welcome screen", |app| app.welcome = true);
+        check("the unsaved-work prompt", |app| update(app, Message::NewSculpt));
+        check("the bug report", |app| update(app, Message::BugReportOpened));
+        check("the orientation prompt", |app| {
+            app.adopt_import(imported_with(Some(brokkr_core::Facing::Back)));
+        });
+    }
+
+    /// The buttons on the welcome card send the message directly, and the
+    /// card they sit on must survive it: a control that closes its own dialog
+    /// on every press can be pressed once.
+    ///
+    /// The welcome screen is dismissed by a list of what closes it, so this
+    /// holds by the message being absent from that list. Pinned because the
+    /// obvious next edit there is to add "the card's own buttons".
+    #[test]
+    fn stepping_the_scale_from_the_welcome_screen_leaves_it_up() {
+        use crate::interface::ScaleStep;
+        let mut app = app();
+        app.welcome = true;
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert_eq!(app.scale_factor(), 1.25, "the button did nothing");
+        assert!(app.welcome, "making the interface larger closed the welcome screen");
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Smaller));
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Reset));
+        assert!(app.welcome, "stepping back closed the welcome screen");
+
+        // The control: the screen can still be closed by what is meant to.
+        update(&mut app, Message::WelcomeClosed);
+        assert!(!app.welcome);
+    }
+
+    /// **A gesture holds positions in the old scale's pixels, so the scale
+    /// may not change under one.** Three things have to be true of a refusal:
+    /// the scale did not move, the status line says how to get past it, and
+    /// the gesture is still alive -- a refusal that ended the drag would be a
+    /// worse bug than the one it prevents.
+    ///
+    /// Each is then released and the same chord accepted, so the refusals are
+    /// seen to be about the gesture and not about the chord.
+    #[test]
+    fn a_scale_change_is_refused_while_a_drag_or_a_sizing_key_is_held() {
+        const REFUSED: &str =
+            "interface scale unchanged — release the mouse button, or the s or u key, first";
+        let mut app = app();
+
+        // A stroke in flight.
+        press(&mut app, centre_of_viewport());
+        assert!(app.drag.is_some(), "the fixture holds no drag");
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.0, "the scale changed under a held drag");
+        assert_eq!(app.status, REFUSED);
+        assert!(app.drag.is_some(), "the refusal ended the drag it was protecting");
+        release(&mut app);
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.25, "the chord stayed refused after the release");
+
+        // A held sizing key. The pointer has to be seen again first: the
+        // accepted change above forgot where it was.
+        app.on_pointer(PointerEvent::Moved { position: centre_of_viewport(), size: SIZE });
+        update(&mut app, Message::SizingStarted(SizingTarget::Radius));
+        assert!(app.sizing.is_some(), "the fixture holds no sizing key");
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.25, "the scale changed under a held sizing key");
+        assert_eq!(app.status, REFUSED);
+        assert!(app.sizing.is_some(), "the refusal ended the sizing gesture");
+        update(&mut app, Message::SizingEnded);
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.5, "the chord stayed refused after the key came up");
+
+        // A timeline key picked up and not yet put down.
+        let middle = 0.5 * app.timeline.width();
+        update(&mut app, Message::TimelineHover(middle));
+        update(&mut app, Message::TimelinePressed);
+        update(&mut app, Message::TimelineReleased);
+        update(&mut app, Message::TimelineHover(middle));
+        update(&mut app, Message::TimelinePressed);
+        assert!(app.timeline.dragged_key().is_some(), "the fixture holds no timeline key");
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.5, "the scale changed under a held timeline key");
+        assert_eq!(app.status, REFUSED);
+        assert!(app.timeline.dragged_key().is_some(), "the refusal dropped the timeline key");
+        update(&mut app, Message::TimelineReleased);
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.75, "the chord stayed refused after the key was let go");
+    }
+
+    /// **A gesture recorded as live under a modal card is stale, and must not
+    /// lock the scale.**
+    ///
+    /// `on_pointer` returns early while a card is up, so the release that
+    /// would have ended the drag is swallowed and `drag` stays set for as long
+    /// as the card does. The same goes for a sizing key whose release arrived
+    /// while something else had the keyboard. Refusing on either would make
+    /// the scale chords dead over exactly the cards they exist to work over.
+    #[test]
+    fn a_held_gesture_does_not_lock_the_scale_under_a_modal_card() {
+        let mut app = app();
+        press(&mut app, centre_of_viewport());
+        update(&mut app, Message::BugReportOpened);
+        release(&mut app);
+        assert!(app.modal_open(), "the fixture raised no card");
+        assert!(
+            app.drag.is_some(),
+            "the release under the card ended the drag, so this no longer tests a stale one"
+        );
+
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.25, "a stale drag locked the scale under the card");
+        assert_eq!(app.status, "interface scale 125%");
+
+        // And a stale sizing gesture, which an accepted change also clears: it
+        // holds a pixel of the scale that has just gone.
+        let mut app = app_at_the_centre();
+        update(&mut app, Message::SizingStarted(SizingTarget::Radius));
+        assert!(app.sizing.is_some(), "the fixture holds no sizing key");
+        app.welcome = true;
+
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.25, "a stale sizing key locked the scale under the card");
+        assert!(app.sizing.is_none(), "a sizing gesture survived the scale it was measured in");
+    }
+
+    /// An application with the pointer resting on the model, which is the
+    /// state a scale change has the most to forget in.
+    fn app_at_the_centre() -> Brokkr {
+        let mut app = app();
+        app.on_pointer(PointerEvent::Moved { position: centre_of_viewport(), size: SIZE });
+        assert!(app.hover.is_some(), "the centre of the viewport should hit the sphere");
+        app
+    }
+
+    /// **Everything measured in the old scale's pixels is gone after a change,
+    /// and the Help menu is not.**
+    ///
+    /// Each of these, left alone, is a visible defect: a ring drawn where the
+    /// pointer no longer is, a context menu that jumps away from the press
+    /// that opened it, a cube face lit under nothing. The Help menu is the
+    /// opposite case -- it holds the buttons that send this message, so
+    /// closing it would make every step a reopen.
+    ///
+    /// The control is the reset at the default that opens the test: it is the
+    /// same message through the same handler, changes nothing, and so must
+    /// forget nothing.
+    #[test]
+    fn a_scale_change_forgets_positions_measured_at_the_old_scale_and_leaves_the_help_menu_open() {
+        use crate::interface::ScaleStep;
+        // Built before `app` names a value. The cube's own two need the
+        // pointer somewhere else, so they get an application of their own.
+        let mut at_the_cube = app();
+        let mut app = app_at_the_centre();
+        // A right click that did not travel opens the tool menu where it
+        // landed.
+        app.on_pointer(PointerEvent::Pressed {
+            button: PointerButton::Right,
+            position: centre_of_viewport(),
+            size: SIZE,
+        });
+        app.on_pointer(PointerEvent::Released { button: PointerButton::Right });
+        update(&mut app, Message::TopMenuToggled(TopMenu::Help));
+
+        let remembered = |app: &Brokkr| {
+            app.cursor.is_some()
+                && app.hover.is_some()
+                && app.hover_body.is_some()
+                && app.menu.is_some()
+                && !app.shared.overlay_snapshot().lines.is_empty()
+        };
+        assert!(remembered(&app), "the fixture did not set up what the change is to forget");
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Reset));
+        assert!(remembered(&app), "a reset that changed nothing forgot the pointer anyway");
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert_eq!(app.scale_factor(), 1.25);
+        assert!(app.cursor.is_none(), "the cursor kept a position in the old scale's pixels");
+        assert!(app.hover.is_none(), "the hover point survived the cursor it was picked through");
+        assert!(app.hover_body.is_none(), "the hovered body survived the cursor");
+        assert!(app.menu.is_none(), "the tool menu stayed up at a pixel that has moved");
+        assert!(
+            app.shared.overlay_snapshot().lines.is_empty(),
+            "the brush ring is still drawn where the pointer used to be"
+        );
+        assert_eq!(app.top_menu, Some(TopMenu::Help), "the menu holding the buttons was closed");
+
+        let app = &mut at_the_cube;
+        let (origin, size) = crate::navcube::corner_rect(Vec2::new(SIZE.x, SIZE.y));
+        let middle = origin + size * 0.5;
+        let over_the_cube = Vector::new(middle.x, middle.y);
+        app.on_pointer(PointerEvent::Moved { position: over_the_cube, size: SIZE });
+        app.on_pointer(PointerEvent::Pressed {
+            button: PointerButton::Right,
+            position: over_the_cube,
+            size: SIZE,
+        });
+        app.on_pointer(PointerEvent::Released { button: PointerButton::Right });
+        assert!(app.cube_hover.is_some(), "the fixture is not over the cube");
+        assert!(app.cube_menu.is_some(), "the fixture did not open the cube's menu");
+
+        update(app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert!(app.cube_hover.is_none(), "a cube face stayed lit under a pointer that moved");
+        assert!(app.cube_menu.is_none(), "the cube's menu stayed up at a pixel that has moved");
+    }
+
+    /// **The test builder must not read the scale from this machine.**
+    ///
+    /// Same trap as the welcome flag, the account and the palette: `new` reads
+    /// `interface.conf` and `with_devices` must not, or every test above that
+    /// starts from "100%" passes or fails on what the developer running the
+    /// suite finds comfortable to read.
+    #[test]
+    fn an_application_built_for_tests_starts_at_the_default_scale() {
+        let app = app();
+        assert_eq!(app.interface_scale, crate::interface::Scale::DEFAULT);
+        assert_eq!(app.scale_factor(), 1.0);
     }
 
     /// The bug-report card was in neither guard: the pointer early return
@@ -19609,6 +20193,7 @@ mod body_panel_tests {
             &mut app,
             Message::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 modifiers: iced::keyboard::Modifiers::default(),
             },
         );
@@ -19925,6 +20510,7 @@ mod rename_tests {
                     app,
                     Message::KeyPressed {
                         key: iced::keyboard::Key::Character("2".into()),
+                        modified_key: iced::keyboard::Key::Character("2".into()),
                         modifiers: iced::keyboard::Modifiers::empty(),
                     },
                 );
@@ -20163,6 +20749,7 @@ mod rename_tests {
             Message::BodyRenameEdited("half a name".to_string()),
             Message::KeyPressed {
                 key: iced::keyboard::Key::Character("1".into()),
+                modified_key: iced::keyboard::Key::Character("1".into()),
                 modifiers: iced::keyboard::Modifiers::empty(),
             },
             Message::MenuClosed,

@@ -148,10 +148,21 @@ fn main() -> iced::Result {
     )
     .init();
 
+    // **Read here as well as in `Brokkr::new`, through the one loader.** The
+    // window's settings are built before the application's state exists, and
+    // they need the scale: see `interface::launch_window`. Two reads of a
+    // three-line file at startup is the price of not threading a value out of
+    // a constructor iced calls by itself.
+    let (size, maximized) = interface::launch_window(interface::load());
+
     iced::application(Brokkr::new, Brokkr::update, Brokkr::view)
         .title(Brokkr::title)
         .subscription(Brokkr::subscription)
         .theme(app_theme)
+        // The interface scale. iced multiplies the system's own factor by
+        // this and lays out again whenever the answer changes, so the hook is
+        // the whole of the wiring.
+        .scale_factor(Brokkr::scale_factor)
         .default_font(theme::FONT)
         .antialiasing(true)
         // The close button must not end the process on its own: unsaved work
@@ -163,6 +174,16 @@ fn main() -> iced::Result {
         // SindriCAD does, so there is one bar instead of two. `panel.rs`'s
         // `header` carries the move, maximise, minimise and close that the
         // decoration would have provided.
-        .window(iced::window::Settings { decorations: false, ..Default::default() })
+        //
+        // The size is iced's default divided by the interface scale, because
+        // iced multiplies it back before asking for the window
+        // (`iced_winit-0.14.0/src/conversion.rs:39-42`): the window opens the
+        // size it always has, and above 100% it opens maximised as well.
+        .window(iced::window::Settings {
+            decorations: false,
+            size,
+            maximized,
+            ..Default::default()
+        })
         .run()
 }
