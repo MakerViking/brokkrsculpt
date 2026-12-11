@@ -1255,7 +1255,14 @@ impl Brokkr {
         let ready = payload.is_some() && !draft.sending;
 
         let preview: Element<'_, Message> = match &payload {
-            Some(report) => scrollable(
+            // With its bar beside the text and not over it. A plain
+            // `scrollable` floats its bar across the content's right-hand ten
+            // pixels, and this content is text wrapped to the full width, so
+            // every full line lost its last character or two under the bar,
+            // in the box whose whole purpose is that it can be read. The
+            // payload nearly always overflows 150 pixels, so the bar was
+            // nearly always there.
+            Some(report) => scroll_to_fit(
                 text(report.to_json())
                     .size(theme::CAPTION_SIZE)
                     .font(theme::MONO)
@@ -4320,7 +4327,9 @@ fn modal_layer<'a>(card: impl Into<Element<'a, Message>>) -> Element<'a, Message
 ///
 /// The one way every card and menu that can outgrow its window is made to
 /// scroll, so they all behave alike: the modal cards, the two menus that drop
-/// from the title bar and the tool's own menu at the cursor.
+/// from the title bar and the tool's own menu at the cursor. The bug report's
+/// preview of what it sends is the one box of a fixed height that uses it, for
+/// the embedded bar described next.
 ///
 /// **The bar is embedded, which is what `spacing` asks for, and that is why
 /// this is safe to wrap around things that nearly always fit.** A floating bar
@@ -4800,6 +4809,71 @@ mod tests {
         assert!(
             close_to(left - theme::S1, 210.0 - theme::S4),
             "the four buttons do not end at the menu's padding"
+        );
+    }
+
+    /// **The bug report's preview wraps short of its own scrollbar.**
+    ///
+    /// The preview is the exact payload, in a box 150 high that scrolls, and
+    /// it is nearly always taller than that. Its scrollbar floated: iced draws
+    /// a floating bar over the right-hand ten pixels of the content, and the
+    /// content here is text wrapped to the full width. So the last character
+    /// or two of every full line was under the bar, in the one place where
+    /// the point is that the user can read exactly what they are sending.
+    ///
+    /// An embedded bar is given 14 pixels beside the content instead, ten for
+    /// itself and four clear, and the text is wrapped to what is left. Before
+    /// that the scrollable and its content were the same width to the pixel,
+    /// which is the form of this that no font can change.
+    #[test]
+    fn the_report_preview_wraps_short_of_its_own_scrollbar() {
+        let mut app = app();
+        update(&mut app, Message::BugReportOpened);
+        // Long, because a session that has done nothing has little to attach
+        // and the payload of a one-line report fits the box. A real one has
+        // the session's trail in it and never does.
+        app.bug_report.as_mut().expect("the card opened").description =
+            iced::widget::text_editor::Content::with_text(
+                &"the text is too small to read\n".repeat(60),
+            );
+        assert!(app.assemble_report().is_some(), "no description, so no preview");
+
+        // A window the whole card fits in, so that the only scrolling is the
+        // preview's own.
+        let mut view = app.view();
+        let (_, found) = laid_out(&mut view, Size::new(1024.0, 1600.0));
+        let payloads: Vec<Rectangle> = found
+            .texts
+            .iter()
+            .filter(|(text, _)| text.starts_with("{\"product\""))
+            .map(|(_, bounds)| *bounds)
+            .collect();
+        assert_eq!(payloads.len(), 1, "the payload is drawn {} times", payloads.len());
+        let payload = payloads[0];
+
+        // The preview is the scrollable whose content is the payload and
+        // nothing else. The card's own scrollable holds it too, with the rest
+        // of the card.
+        let previews: Vec<(Rectangle, Rectangle)> =
+            found.scrollables.iter().filter(|(_, content)| *content == payload).copied().collect();
+        assert_eq!(previews.len(), 1, "{} scrollables hold just the payload", previews.len());
+        let (bounds, content) = previews[0];
+
+        assert_eq!(bounds.height, 150.0, "the preview is not its fixed height");
+        assert!(
+            content.height > bounds.height,
+            "the payload is only {} tall, so the preview has no scrollbar",
+            content.height
+        );
+        assert!(
+            close_to(bounds.width - content.width, 10.0 + theme::S1),
+            "the payload is {} wide in a preview {} wide: the bar has no room of its own",
+            content.width,
+            bounds.width
+        );
+        assert!(
+            bounds.x + bounds.width <= 1024.0 / 2.0 + 520.0 / 2.0 + 0.01,
+            "the preview runs past the card's column: {bounds:?}"
         );
     }
 

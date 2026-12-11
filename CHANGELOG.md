@@ -123,6 +123,11 @@ real hardware.
   drawn across the edge of the button beside it. Each label now has the whole
   width of its own button.
 
+- **The bug report's preview no longer hides the end of each line under its
+  scrollbar.** The box that shows exactly what will be sent drew its scrollbar
+  over the last character or two of every full line. The text now wraps beside
+  the bar.
+
 - **Resizing the window no longer cuts a move in two or commits a half-typed
   name.** With the move gizmo up, a resize closed the move as its own undo
   step, and a name being typed in the BODIES list was taken as finished. The
