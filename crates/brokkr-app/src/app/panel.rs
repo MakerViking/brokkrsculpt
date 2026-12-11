@@ -419,6 +419,27 @@ impl Brokkr {
         // is most of the window. Two lines hold that sentence beside a long
         // file name in a window 1024 wide, as measured with the fonts of one
         // Linux machine; in a narrower window its end is cut off.
+        //
+        // **And in a narrow enough window there is no status at all, which is
+        // accepted and not overlooked.** The status is the one child of its
+        // group that fills, so it is given what the wordmark, the menus and
+        // the name leave. A window opened at the launch size and then scaled
+        // up without being maximised is 585 layout pixels wide at 175% and
+        // 512 at 200%, and there, measured with the same machine's fonts, the
+        // status is about 175 and 105 pixels wide beside `untitled`, 105 and
+        // 30 beside a name of 21 characters, and 45 and nothing beside a long
+        // one. The sentence that refuses a change of scale wants about 190 to
+        // show whole in its two lines. So in that window a refused step, the
+        // end of the table and a failed save can each go unread, and the
+        // only other copy of the status is under Export.
+        //
+        // Left so because nothing here repairs the worst of it. Had the name
+        // given way first, the status would have about 150 pixels at 512,
+        // still short of that sentence, and it cannot be measured ahead of
+        // the name without also moving to the right-hand end of the bar in
+        // every window. What bounds the damage is that the window is hard to
+        // arrive at and easy to leave: maximise is always on the bar, and a
+        // scale above the default opens maximised from the next launch on.
         let status_lines =
             2.0 * text::LineHeight::default().to_absolute(iced::Pixels(theme::CAPTION_SIZE)).0;
 
@@ -4462,17 +4483,45 @@ mod tests {
             );
         }
 
+        // The name as it is drawn: cut to 34 characters, the tail kept, with
+        // the star that says there is unsaved work still on the end. A name
+        // kept whole on its one line and clipped would satisfy everything
+        // above, and would take nearly twice the width out of what is left
+        // for the status.
+        {
+            let mut header = app.header();
+            let (_, found) = laid_out(&mut header, Size::new(1024.0, 768.0));
+            // Exactly one run of text reads this, or `text` would panic.
+            let _ = found.text("…h-to-run-past-the-bar-v12.brokkr*");
+            assert!(
+                !found.texts.iter().any(|(text, _)| text.contains("a-dragon-with")),
+                "the name is drawn whole: {:?}",
+                found.texts
+            );
+        }
+
         // And the status, which wraps: two lines of it and the bar's padding
         // is as tall as the bar may get, however much there is to say.
+        //
+        // At 1024 the bar has to be exactly that tall, because there the
+        // status has room to wrap and so has something to be cut off. At 512,
+        // beside this name, it has no width at all -- see `header` for why
+        // that is left -- and the bound holds without the cap doing anything.
         app.status = "could not relaunch after the update, and here is why at length. ".repeat(40);
+        let capped = 2.0 * theme::S2 + 2.0 * line(theme::CAPTION_SIZE);
         for width in [1024.0, 512.0] {
             let (long, height) = controls(&app, width);
             assert_eq!(long, expected, "a long status moved or squeezed a control at {width}");
             assert!(
-                height <= 2.0 * theme::S2 + 2.0 * line(theme::CAPTION_SIZE) + 0.01,
+                height <= capped + 0.01,
                 "a long status made the bar {height} tall at {width} wide"
             );
         }
+        let (_, height) = controls(&app, 1024.0);
+        assert!(
+            close_to(height, capped),
+            "the status did not come to two lines at 1024 wide, so nothing was capped: {height}"
+        );
     }
 
     /// **A card that fits is exactly where it was before cards could scroll**,
