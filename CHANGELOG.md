@@ -71,8 +71,9 @@ real hardware.
   contrast is low. That's true of the faintest text, and this build doesn't
   change it.
 
-  Nobody has seen any of this on a Windows or Mac screen yet, and Windows is
-  where the request came from.
+  Nobody has seen any of this running on a screen yet, on any system. So far
+  it is checked by the test suite only. Windows is where the request came
+  from.
 
 - **Your own filaments in the exported 3MF.** A new **FILAMENT** section in the
   properties panel shows what is loaded in each of the printer's slots, and
