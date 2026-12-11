@@ -298,7 +298,16 @@ pub fn load() -> Scale {
 /// hypothetical: on 2026-09-05 a test sending `PaletteSynced` replaced the
 /// synced `filaments.conf` on the developer's machine with its own fixture. A
 /// test that wants the file goes through [`write_to`] and a path of its own.
+///
+/// Inert is not the same as always succeeding. A test can ask for the failure
+/// instead, through [`SavesFail`], and still no file is touched.
 pub fn save(scale: Scale) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        if SAVES_FAIL.get() {
+            return Err(SavesFail::WHY.to_string());
+        }
+    }
     if cfg!(test) {
         return Ok(());
     }
@@ -306,6 +315,49 @@ pub fn save(scale: Scale) -> Result<(), String> {
         return Err("no config directory to write to".to_string());
     };
     write_to(&path, scale)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether [`save`] fails on this thread. See [`SavesFail`].
+    static SAVES_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While one of these is alive, every [`save`] on its thread fails.
+///
+/// **What the application does after a save that failed is the part that
+/// matters, and nothing could show it one.** `save` is inert under test, so
+/// the application's tests only ever saw the write succeed -- and the failure
+/// they could not reach is the one that sends somebody back to an unreadable
+/// screen at the next launch. This makes the failure without making a file:
+/// no path is opened, no directory is looked for and no environment variable
+/// is read or set.
+///
+/// Per thread, as the counters in `brokkr-core` are and for their reason: the
+/// suite runs its tests on parallel threads, and a shared switch would fail
+/// the saves of whichever other test happened to be running. And a guard
+/// rather than a setter, so that a test which panics half way still puts the
+/// switch back for whatever the harness runs on that thread next.
+#[cfg(test)]
+pub(crate) struct SavesFail(());
+
+#[cfg(test)]
+impl SavesFail {
+    /// What a failed save says, worded as [`write_to`] words a real one.
+    pub(crate) const WHY: &'static str = "could not write /scratch/interface.conf: read-only";
+
+    /// Make every save on this thread fail until the value is dropped.
+    pub(crate) fn on_this_thread() -> Self {
+        SAVES_FAIL.set(true);
+        SavesFail(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for SavesFail {
+    fn drop(&mut self) {
+        SAVES_FAIL.set(false);
+    }
 }
 
 /// The size to ask for at launch, and whether to open maximised.

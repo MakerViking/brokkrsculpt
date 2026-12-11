@@ -711,6 +711,22 @@ pub struct Brokkr {
     /// means something else the moment this number changes. One writer is
     /// what makes it possible to say which of them are dealt with.
     interface_scale: crate::interface::Scale,
+    /// Whether the scale on screen is one the last write failed to put in
+    /// `interface.conf`.
+    ///
+    /// A failed write is reported in the status line of the step that failed,
+    /// and a status line lasts until the next message that writes one. The
+    /// next press of the same chord is such a message, and a held chord
+    /// repeats: somebody who held ctrl `+` to the top of the table with the
+    /// file unwritable was shown "could not save it" at every step and then,
+    /// one key repeat later, a grey "that is the largest" with no sign that
+    /// the next launch would open at the old size. So the failure is kept,
+    /// and a press that changes nothing tries the write again and says how
+    /// that went. See `Brokkr::retry_interface_scale_save`.
+    ///
+    /// Never set at a first run. Nothing is written until the scale is
+    /// changed, so there is nothing to have failed.
+    interface_scale_unsaved: bool,
     /// The filament loaded in each of the printer's slots. See
     /// [`crate::palette`] for why this is machine state rather than part of the
     /// document: a sculpt stores a slot NUMBER, and which filament that is
@@ -2116,6 +2132,7 @@ impl Brokkr {
             welcome: false,
             welcome_on_startup: true,
             interface_scale: crate::interface::Scale::DEFAULT,
+            interface_scale_unsaved: false,
             palette: crate::palette::Palette::default(),
             feed: crate::articles::Feed::default(),
             account: None,
@@ -9028,14 +9045,23 @@ impl Brokkr {
             return;
         }
         let Some(next) = self.interface_scale.stepped(step) else {
-            self.status = crate::interface::said_at_the_end(self.interface_scale);
+            // The end of the table, which a held chord reaches and then goes
+            // on arriving at. Said as an answer -- unless the scale on screen
+            // is one that could not be saved, and then that is still the
+            // thing to say, on this repeat and every one after it.
+            self.status = match self.retry_interface_scale_save() {
+                Ok(()) => crate::interface::said_at_the_end(self.interface_scale),
+                failed => crate::interface::said(self.interface_scale, &failed),
+            };
             return;
         };
         if next == self.interface_scale {
-            // A reset at the default. Nothing changed, so nothing is forgotten
-            // and nothing is written, but it is answered: a chord that does
-            // nothing visible reads as a chord that is not bound.
-            self.status = crate::interface::said(next, &Ok(()));
+            // A reset at the default. Nothing changed, so nothing is
+            // forgotten, and nothing is written unless the last write failed.
+            // But it is answered: a chord that does nothing visible reads as
+            // a chord that is not bound.
+            let retried = self.retry_interface_scale_save();
+            self.status = crate::interface::said(next, &retried);
             return;
         }
         self.interface_scale = next;
@@ -9050,7 +9076,30 @@ impl Brokkr {
         self.sizing = None;
         self.shared.forget_surface();
         self.refresh_overlay();
-        self.status = crate::interface::said(next, &crate::interface::save(next));
+        let saved = crate::interface::save(next);
+        self.interface_scale_unsaved = saved.is_err();
+        self.status = crate::interface::said(next, &saved);
+    }
+
+    /// Try again to write a scale the last write failed to save, and say how
+    /// it went. `Ok` without touching the file when there is nothing owed.
+    ///
+    /// For the presses that change nothing: a step asked for at the end of
+    /// the table, and a reset at the default. Each writes a status line of
+    /// its own, and a held chord delivers them one key repeat after the step
+    /// that failed, so without this the failure was on screen for the length
+    /// of that one repeat. See `interface_scale_unsaved`.
+    ///
+    /// **Only ever after a failure in this session.** A first run changes
+    /// nothing and so writes nothing, and that must stay true of somebody
+    /// who presses ctrl `-` at 100% to see what it does.
+    fn retry_interface_scale_save(&mut self) -> Result<(), String> {
+        if !self.interface_scale_unsaved {
+            return Ok(());
+        }
+        let saved = crate::interface::save(self.interface_scale);
+        self.interface_scale_unsaved = saved.is_err();
+        saved
     }
 
     /// Adopt a new size for the 3D view, and rebuild what was built from the
@@ -12511,6 +12560,69 @@ mod tests {
         );
         key(&mut app, "1", bare());
         assert_eq!(app.brush.kind, BrushKind::ALL[0], "an honest 1 no longer selects brush 1");
+    }
+
+    /// **A scale that could not be saved goes on saying so**, for as long as
+    /// the chord that set it goes on arriving.
+    ///
+    /// A held chord repeats. With `interface.conf` unwritable, each step up
+    /// the table reported its failed write, and then the first repeat past
+    /// the top replaced that with "that is the largest": the last thing on
+    /// screen was a quiet answer, and the next launch opened at the old size.
+    /// The reset did the same one press sooner.
+    ///
+    /// Three controls. A press at the end with nothing owed says the ordinary
+    /// thing although a write would fail, so nothing is being written at a
+    /// first run. And once writing works again, one more press at the end
+    /// writes, stops reporting, and stays stopped.
+    #[test]
+    fn a_scale_that_could_not_be_saved_is_still_reported_when_the_chord_repeats() {
+        let could_not = |percent: u16| {
+            format!(
+                "interface scale {percent}% — could not save it: could not write \
+                 /scratch/interface.conf: read-only"
+            )
+        };
+        let mut app = app();
+        let failing = crate::interface::SavesFail::on_this_thread();
+
+        // Nothing has been changed, so nothing is owed and nothing is tried.
+        key(&mut app, "-", command());
+        assert_eq!(app.status, "interface scale 100% — that is the smallest");
+        key(&mut app, "0", command());
+        assert_eq!(app.status, "interface scale 100%");
+
+        for percent in [125, 150, 175, 200] {
+            key(&mut app, "+", command());
+            assert_eq!(app.status, could_not(percent));
+        }
+        // The chord is still held, and there is nowhere left to step.
+        for _ in 0..3 {
+            key(&mut app, "+", command());
+            assert_eq!(app.scale_factor(), 2.0);
+            assert_eq!(app.status, could_not(200), "a repeat at the top hid the failed save");
+        }
+
+        // The reset fails too, and so does the reset that follows it.
+        key(&mut app, "0", command());
+        assert_eq!(app.status, could_not(100));
+        key(&mut app, "0", command());
+        assert_eq!(app.status, could_not(100), "a second reset hid the failed save");
+        key(&mut app, "-", command());
+        assert_eq!(app.status, could_not(100), "a repeat at the bottom hid the failed save");
+
+        // Writing works again. The next press that changes nothing saves what
+        // is on screen, and from then on there is nothing to report.
+        drop(failing);
+        key(&mut app, "-", command());
+        assert_eq!(app.status, "interface scale 100% — that is the smallest");
+        let failing = crate::interface::SavesFail::on_this_thread();
+        key(&mut app, "-", command());
+        assert_eq!(
+            app.status, "interface scale 100% — that is the smallest",
+            "a scale that had been saved was written again"
+        );
+        drop(failing);
     }
 
     /// **The one exemption from the keyboard modal guard, on every card it has
