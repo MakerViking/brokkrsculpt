@@ -1865,7 +1865,10 @@ impl Brokkr {
     /// guard in `update` instead, which meant re-entering the one function
     /// every message passes through -- so every other guard in it had to be
     /// safe against running twice, to serve one request at startup.
-    pub fn new() -> (Self, Task<Message>) {
+    ///
+    /// The interface scale is handed in and not read here, because `main` has
+    /// already read it to size the window and the two must be one value.
+    pub fn new(interface_scale: crate::interface::Scale) -> (Self, Task<Message>) {
         let mut app = Self::with_devices(Tablet::start(), SpaceMouse::start());
         // **Read here and not in `with_devices`, which is what the tests
         // build through.** The welcome screen is modal, so an application
@@ -1888,12 +1891,13 @@ impl Brokkr {
         // the developer's own `filaments.conf` would assert against whatever
         // happens to be loaded in their printer.
         app.palette = crate::palette::Palette::load();
-        // And the interface scale, for that reason a fourth time: a suite that
-        // read the developer's own `interface.conf` would build every window
-        // of every test at whatever size they find comfortable. `main` has
-        // already read the same file through the same loader, to size the
-        // window before this state existed.
-        app.interface_scale = crate::interface::load();
+        // And the interface scale, set here for that reason a fourth time: a
+        // suite whose builder read the developer's own `interface.conf` would
+        // build every window of every test at whatever size they find
+        // comfortable. Unlike the three above it is not read here either.
+        // `main` read it to size the window before this state existed, and
+        // this is that same value.
+        app.interface_scale = interface_scale;
         // The screen is up, so its articles are wanted. The only other place
         // that raises it, `Message::WelcomeOpened`, asks for them too.
         let mut boot =
@@ -10795,8 +10799,11 @@ impl Default for Brokkr {
     /// The application without its boot task, which is what a `Default` can
     /// promise. `Brokkr::new` is what `main` uses, and it returns the work to
     /// be done before the first frame as well.
+    ///
+    /// It reads the interface scale for itself, having no `main` to be handed
+    /// one by.
     fn default() -> Self {
-        Self::new().0
+        Self::new(crate::interface::load()).0
     }
 }
 
@@ -13117,10 +13124,11 @@ mod tests {
 
     /// **The test builder must not read the scale from this machine.**
     ///
-    /// Same trap as the welcome flag, the account and the palette: `new` reads
-    /// `interface.conf` and `with_devices` must not, or every test above that
-    /// starts from "100%" passes or fails on what the developer running the
-    /// suite finds comfortable to read.
+    /// Same trap as the welcome flag, the account and the palette: `new` is
+    /// handed what `main` read from `interface.conf`, and `with_devices` must
+    /// read nothing, or every test above that starts from "100%" passes or
+    /// fails on what the developer running the suite finds comfortable to
+    /// read.
     #[test]
     fn an_application_built_for_tests_starts_at_the_default_scale() {
         let app = app();

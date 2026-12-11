@@ -147,14 +147,21 @@ fn main() -> iced::Result {
     )
     .init();
 
-    // **Read here as well as in `Brokkr::new`, through the one loader.** The
+    // **Read once, here, and handed to both things that need it.** The
     // window's settings are built before the application's state exists, and
-    // they need the scale: see `interface::launch_window`. Two reads of a
-    // three-line file at startup is the price of not threading a value out of
-    // a constructor iced calls by itself.
-    let (size, maximized) = interface::launch_window(interface::load());
+    // they need the scale: see `interface::launch_window`. The state needs it
+    // too, and is given this value where it used to read the file again. iced
+    // sizes the window from the settings and scales it by what the state
+    // answers (`iced_winit-0.14.0/src/lib.rs:1391`, `conversion.rs:39-43`),
+    // so two reads that disagreed opened a window sized for one scale and
+    // laid out at another -- and a second copy of the application stepping
+    // the scale in between is all that takes. iced boots through any closure
+    // that returns the state (`iced-0.14.0/src/application.rs:540-548`), so
+    // the value can simply be carried in.
+    let scale = interface::load();
+    let (size, maximized) = interface::launch_window(scale);
 
-    iced::application(Brokkr::new, Brokkr::update, Brokkr::view)
+    iced::application(move || Brokkr::new(scale), Brokkr::update, Brokkr::view)
         .title(Brokkr::title)
         .subscription(Brokkr::subscription)
         .theme(app_theme)
