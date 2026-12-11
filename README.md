@@ -203,6 +203,7 @@ sudo usermod -aG input $USER
 | hold `s`, drag | resize the brush (ZBrush's Draw Size) |
 | hold `u`, drag | change strength (ZBrush's Z Intensity) |
 | ctrl z, ctrl shift z | undo, redo |
+| ctrl +, ctrl -, ctrl 0 | interface scale: larger, smaller, back to normal |
 | pen pressure | scales the brush |
 | pen eraser end | inverts the brush |
 | pen tilt | steers which way the brush pushes |

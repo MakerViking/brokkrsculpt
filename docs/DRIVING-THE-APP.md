@@ -36,7 +36,9 @@ pgrep -x brokkrsculpt || ./target/release/brokkrsculpt &
 
 **2. Drive it.** Coordinates are WINDOW-LOCAL; `drive.py` reads the window
 position from KWin every run, so nothing is hard-coded to where the window
-happened to be.
+happened to be. The unit is the compositor's logical pixel, which is the
+application's layout pixel only at an interface scale of 100%. For any other,
+see [the section on it](#driving-at-an-interface-scale-other-than-100) below.
 
 ```bash
 cat > /tmp/t.txt <<'EOF'
@@ -65,6 +67,48 @@ Verified: the brush ring drawn at the pointer lands at exactly
 assume that survives a change of scale or a second monitor — re-check it by
 moving to a point over the model and confirming the ring is where you aimed.
 
+## Driving at an interface scale other than 100%
+
+The application multiplies its whole layout by the interface scale, set from
+the welcome screen, the Help menu or with ctrl `+` and ctrl `-`. `drive.py`
+aims in the compositor's pixels, which that setting does not touch. So a
+layout position `(x, y)`, the kind the code's constants give you, is driven
+at `(x * scale, y * scale)`.
+
+Put `scale 1.5` at the top of the script and write the rest in layout pixels;
+the multiplication is done for you. The driver cannot read the application's
+setting, so a script that changes the scale follows the chord with a new
+`scale` line. A script written for 100% aims at the wrong places at anything
+else.
+
+A capture is a picture of the screen, so the interface scale is already in it.
+With no `scale` line, a capture position still divides by the output's scale
+and nothing else. Under a `scale` line it divides by the output's scale and
+then by the interface scale as well.
+
+**The setting is saved, and a driven chord saves it too.** Every accepted step
+writes `interface.conf` in the real config directory, so the next launch, the
+owner's included, comes up at whatever size the script left. Launch the
+application under test against scratch directories instead, and set both: the
+state directory holds the autosave and the pending crash report, and a launch
+takes the report.
+
+```bash
+mkdir -p /tmp/brokkr-scratch/config /tmp/brokkr-scratch/state
+XDG_CONFIG_HOME=/tmp/brokkr-scratch/config XDG_STATE_HOME=/tmp/brokkr-scratch/state \
+    ./target/release/brokkrsculpt &
+```
+
+A scratch config is a first run, so the welcome screen is up and covers the
+viewport until `key esc` closes it. A window that starts above 100% opens
+maximised, so the `1024x768` in the examples here is not its size. Ask
+`drive.py --geometry`.
+
+None of this section has been checked by driving yet. It is arithmetic over
+the fact that iced multiplies the system's factor by the application's. Check
+it the way the conversion above was checked: move to a point over the model
+and confirm the ring is where you aimed.
+
 ## Controls worth knowing before you script anything
 
 - **Left** press picks a gizmo handle, or sculpts.
@@ -73,6 +117,16 @@ moving to a point over the model and confirming the ring is where you aimed.
 - **Wheel** zooms about the surface under the cursor.
 - `w` arms the transform gizmo, `1`-`8` pick a brush, `x`/`y`/`z` toggle a
   mirror plane, `m` masks, `esc` cancels a live drag, `ctrl+z` undoes.
+- `ctrl` with `+`, `-` or `0` makes the whole interface larger, smaller, or
+  the normal size again, and works with a dialog open. Refused while a drag or
+  the `s` or `u` key is held. A text field that has the focus sees the key
+  first and may type it instead, the bug report's description included, so
+  click outside the field before the chord.
+- **A key name in `drive.py` is a position, and the keyboard layout decides
+  the character.** `key +` and `key -` press the keys that type those on this
+  desktop's Norwegian layout. From a US chart the same two characters are
+  different keys, and ctrl `-` arrives as ctrl `+`. `=` is shift `0` here, so
+  there is no `key =`.
 - A **release with no motion is deliberately a no-op** — it will not re-bake.
   If you are testing a drag, move at least a few pixels.
 
@@ -83,6 +137,17 @@ moving to a point over the model and confirming the ring is where you aimed.
 forward, because the alternative is typing into the user's terminal — that is
 how a capture once showed a brush changed and a mirror plane on that no code
 had touched. If it refuses, something took focus back; do not work around it.
+`not driving` is a different message and a different fact: KWin never said it
+had raised the window, so either no window of that class is open or the
+request itself could not be run. It quotes what KWin answered. That is a
+reason to look at the request and says nothing about who is at the desk.
+
+**A locked session looks focused and quiet.** KWin keeps naming the
+application as the active window under the lock screen, and the pointer does
+not move, so neither check notices. Keys go to the password field and a
+capture returns the last frame before the lock. Both tools ask logind for
+`LockedHint` first and stop with "the session is locked". The idle lock here
+is 15 minutes, so a long build between two drives is enough to meet it.
 
 **Absolute, never relative.** libinput accelerates relative motion, so a delta
 of 500 does not travel 500 pixels. The device is absolute over the logical

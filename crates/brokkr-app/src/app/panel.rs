@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use brokkr_core::{BrushKind, FalloffCurve, MaskFilter, MirrorAxis, PatternKind};
 use iced::widget::{
-    button, checkbox, column, container, mouse_area, opaque, pick_list, rich_text, row, scrollable,
-    sensor, slider, space, span, stack, text, text_editor, text_input,
+    button, checkbox, column, container, mouse_area, opaque, pick_list, responsive, rich_text, row,
+    scrollable, sensor, slider, space, span, stack, text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Length, Padding};
 
@@ -247,13 +247,38 @@ impl Brokkr {
 
         match self.top_menu {
             // Over everything, and offset down past the bar it drops from.
-            Some(which) => stack![
-                body,
-                container(self.top_menu_panel(which))
-                    .padding(Padding { top: 40.0, ..Padding::ZERO }),
-                self.resize_frame(),
-            ]
-            .into(),
+            //
+            // **Each menu at a depth of its own, which is what the empty
+            // layers are for.** A card and both menus are, to the widget
+            // tree, one scrollable each: the containers and the `opaque`
+            // around it pass its identity straight through
+            // (`iced_widget-0.14.2/src/container.rs:236-250`,
+            // `helpers.rs:600-614`). A tree keeps the state of a widget whose
+            // kind has not changed at its place
+            // (`iced_core-0.14.0/src/widget/tree.rs:63-67`), and how far a
+            // scrollable is scrolled is its state. So with all three at the
+            // same depth, whatever replaced a scrolled menu inside one update
+            // opened scrolled by as much:
+            // "Welcome screen", chosen from the foot of a Help menu in a short
+            // window, raised the welcome card with its first row -- the scale
+            // control, put first so that it is always showing -- above the top
+            // of the window. A card is the second layer, the File menu the
+            // third and the Help menu the fourth, so each finds something that
+            // is not a scrollable where the last one was and starts at its
+            // top.
+            //
+            // The empty layers cost nothing: a stack takes its size from its
+            // first layer, which is still `body`, and a `space` has no size
+            // and takes no event.
+            Some(which) => {
+                let menu = container(self.top_menu_panel(which))
+                    .padding(Padding { top: 40.0, ..Padding::ZERO });
+                match which {
+                    TopMenu::File => stack![body, space(), menu, self.resize_frame()],
+                    TopMenu::Help => stack![body, space(), space(), menu, self.resize_frame()],
+                }
+                .into()
+            }
             None => stack![body, self.resize_frame()].into(),
         }
     }
@@ -328,13 +353,18 @@ impl Brokkr {
     }
 
     fn header(&self) -> Element<'_, Message> {
+        // The side of the mark, which is the tallest thing in the bar that
+        // does not wrap. Named because the bar's padding is worked out from
+        // it further down, and the two must not come apart.
+        const MARK: f32 = 24.0;
+
         // The wordmark, as ONE text run rather than two widgets side by side.
         // Two `text`s in a row cannot sit flush: a row's spacing applies
         // between them, and setting it to zero leaves the glyphs kerned as two
         // separate runs anyway. `rich_text` colours spans inside a single run,
         // which is what makes it read as BrokkrSCULPT and not Brokkr SCULPT.
         let wordmark = row![
-            crate::logo::mark(24.0),
+            crate::logo::mark(MARK),
             rich_text::<(), Message, _, _>([
                 span("Brokkr").color(theme::TEXT),
                 span("SCULPT").color(theme::ACCENT),
@@ -384,23 +414,107 @@ impl Brokkr {
                 .on_press(message)
         };
 
-        let bar = row![
+        // Two lines of the status and no more, as a height.
+        //
+        // The status wraps, and has to: the sentence a failed relaunch leaves
+        // here is some 170 characters, far longer than the bar, and once the
+        // welcome screen is down the only other copy of it is under Export,
+        // in a section that may be folded shut. But a wrap with no bound makes
+        // the bar as tall as the sentence is long, and in a narrow window that
+        // is most of the window. Two lines hold that sentence beside a long
+        // file name in a window 1024 wide, as measured with the fonts of one
+        // Linux machine; in a narrower window its end is cut off.
+        //
+        // **And in a narrow enough window there is no status at all, which is
+        // accepted and not overlooked.** The status is the one child of its
+        // group that fills, so it is given what the wordmark, the menus and
+        // the name leave. A window opened at the launch size and then scaled
+        // up without being maximised is 585 layout pixels wide at 175% and
+        // 512 at 200%, and there, measured with the same machine's fonts, the
+        // status is about 175 and 105 pixels wide beside `untitled`, 105 and
+        // 30 beside a name of 21 characters, and 45 and nothing beside a long
+        // one. The sentence that refuses a change of scale wants about 190 to
+        // show whole in its two lines. So in that window a refused step, the
+        // end of the table and a failed save can each go unread, and the
+        // only other copy of the status is under Export.
+        //
+        // Left so because nothing here repairs the worst of it. Had the name
+        // given way first, the status would have about 150 pixels at 512,
+        // still short of that sentence, and it cannot be measured ahead of
+        // the name without also moving to the right-hand end of the bar in
+        // every window. What bounds the damage is that the window is hard to
+        // arrive at and easy to leave: maximise is always on the bar, and a
+        // scale above the default opens maximised from the next launch on.
+        let status_lines =
+            2.0 * text::LineHeight::default().to_absolute(iced::Pixels(theme::CAPTION_SIZE)).0;
+
+        // Everything in the bar that can give way, as ONE group, so that the
+        // three controls after it are not part of the contest.
+        let left = row![
             wordmark,
             menus,
-            text(title).size(theme::CAPTION_SIZE).color(theme::TEXT_MUTE),
+            // Cut to a length and kept on one line. A name used to be drawn
+            // whole and wrapped where it ran out of room, and in a row that is
+            // not a cosmetic problem: see the comment on `bar` below.
+            text(shorten(&title))
+                .size(theme::CAPTION_SIZE)
+                .color(theme::TEXT_MUTE)
+                .wrapping(text::Wrapping::None),
             // Takes the slack, so the status and the controls sit right and
             // everything else stays left.
-            text(self.status.clone())
-                .size(theme::CAPTION_SIZE)
-                .width(Length::Fill)
-                .align_x(Alignment::End)
-                .color(
-                    if self.status.contains("not exported") || self.status.contains("could not") {
-                        theme::ERROR
-                    } else {
-                        theme::TEXT_MUTE
-                    }
-                ),
+            container(
+                text(self.status.clone())
+                    .size(theme::CAPTION_SIZE)
+                    .width(Length::Fill)
+                    .align_x(Alignment::End)
+                    .color(
+                        if self.status.contains("not exported") || self.status.contains("could not")
+                        {
+                            theme::ERROR
+                        } else {
+                            theme::TEXT_MUTE
+                        }
+                    ),
+            )
+            .width(Length::Fill)
+            .max_height(status_lines)
+            .clip(true),
+        ]
+        .spacing(theme::S4)
+        .align_y(Alignment::Center);
+
+        // **The controls are sized before anything that can grow.** A row
+        // lays out its shrink-sized children first, in index order, each
+        // taking what it wants from the width still unspent, and only then
+        // hands what is left to the children that fill
+        // (`iced_core-0.14.0/src/layout/flex.rs:99-139`, `:191-245`). When
+        // this was one flat row the name came before the controls in that
+        // order, so a long enough file name spent the whole width and left
+        // minimise, maximise and close with none -- in a window that has no
+        // other way to be closed. As the only fill child, the group is now
+        // measured last and gets what the controls did not take.
+        //
+        // Clipped, because the group can still be handed less than its fixed
+        // parts need, and a name on one line is drawn past the box it was
+        // given rather than squeezed into it. The spacing is the same token
+        // inside the group and out, so nothing moves while everything fits.
+        //
+        // **The row is always as tall as two lines of status, and the padding
+        // round it gives up the difference.** A row is as tall as its tallest
+        // child. That was the mark until the status wrapped, and two lines of
+        // a caption are 26 pixels to the mark's 24, so the bar was two pixels
+        // taller for as long as a long sentence stood in it and the tool
+        // strip, the viewport and the panel were two pixels lower. At 100% in
+        // a wide window few sentences wrap. At 200% on a 1280x720 screen the
+        // layout is 640 wide and most do: arming the gizmo there moved the
+        // bar's lower edge by six device pixels and resized the viewport with
+        // it. So the row has the 26 outright, whatever the status says, and
+        // the padding above and below is the one pixel less that keeps the bar
+        // at 36. Everything in the row is centred in it, which puts the mark,
+        // the menus, the controls and one line of status exactly where six of
+        // padding round a 24 pixel row put them.
+        let bar = row![
+            container(left).width(Length::Fill).clip(true),
             control(icon::IconName::Minimise, theme::window_control, Message::WindowMinimise),
             control(
                 icon::IconName::Maximise,
@@ -410,7 +524,9 @@ impl Brokkr {
             control(icon::IconName::Close, theme::window_control_close, Message::WindowClose),
         ]
         .spacing(theme::S4)
+        .height(Length::Fixed(status_lines))
         .align_y(Alignment::Center);
+        let above_and_below = theme::S2 - (status_lines - MARK) / 2.0;
 
         container(
             // Dragging the bar moves the window, and a double click maximises
@@ -421,9 +537,84 @@ impl Brokkr {
                 .on_press(Message::TitleBarDragged)
                 .on_double_click(Message::TitleBarDoubleClicked),
         )
-        .padding(Padding { top: theme::S2, bottom: theme::S2, left: theme::S4, right: theme::S3 })
+        .padding(Padding {
+            top: above_and_below,
+            bottom: above_and_below,
+            left: theme::S4,
+            right: theme::S3,
+        })
         .width(Length::Fill)
         .style(theme::panel)
+        .into()
+    }
+
+    /// The interface scale's control: `A-`, the scale it is at, `A+`.
+    ///
+    /// Drawn in two places, the head of the welcome screen and the top of the
+    /// Help menu, and built here so the two cannot come to differ. See
+    /// [`crate::interface`] for what the scale is and why it moves in steps.
+    ///
+    /// # Large, because of who it is for
+    ///
+    /// It was asked for by somebody who could not read the screen, so it cannot
+    /// be one more line of caption-sized text that has to be read to be found.
+    /// The glyphs are the largest text the application sets, a letter with a
+    /// sign beside it is the convention for exactly this control, and the pair
+    /// can be told apart by shape without reading either.
+    ///
+    /// They are 26 high as a line and 32 with the padding, which is the height
+    /// of the welcome screen's lockup: the row they share there does not grow,
+    /// and neither does the card.
+    ///
+    /// # An end that cannot step says so
+    ///
+    /// A button at the end of the table has no `on_press`, which is what makes
+    /// an iced button inert. The glyph is muted by an explicit colour and not
+    /// left to the style, because `theme::tool_button` draws a disabled button
+    /// exactly as it draws an idle one, and a control that looks pressable and
+    /// is not reads as a control that is broken.
+    ///
+    /// # The readout is between the buttons, and that is geometry
+    ///
+    /// **A press here moves the layout out from under the pointer.** The window
+    /// keeps its size and everything in it is laid out again at the new scale,
+    /// so a second press without moving the mouse lands on whatever has
+    /// arrived underneath. The readout is inert and sits where the opposite
+    /// button would otherwise be: a press that has drifted off `A+` finds the
+    /// number or the text around the row, and never `A-`. Every width is
+    /// fixed, so the row is the same size whatever the number says and the
+    /// buttons do not shift as it changes.
+    fn interface_scale_stepper(&self) -> Element<'_, Message> {
+        use crate::interface::ScaleStep;
+
+        const BUTTON: f32 = 44.0;
+        const READOUT: f32 = 56.0;
+
+        let scale = self.interface_scale;
+        let stepper = |label: &'static str, step: ScaleStep| {
+            let enabled = scale.stepped(step).is_some();
+            button(
+                text(label)
+                    .size(theme::TITLE_SIZE)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .color(if enabled { theme::TEXT } else { theme::TEXT_MUTE }),
+            )
+            .width(Length::Fixed(BUTTON))
+            .padding(Padding { top: 3.0, bottom: 3.0, left: 0.0, right: 0.0 })
+            .style(theme::tool_button)
+            .on_press_maybe(enabled.then_some(Message::InterfaceScaleStepped(step)))
+        };
+
+        row![
+            stepper("A-", ScaleStep::Smaller),
+            container(text(scale.to_string()).size(theme::TEXT_SIZE).color(theme::TEXT))
+                .width(Length::Fixed(READOUT))
+                .align_x(Alignment::Center),
+            stepper("A+", ScaleStep::Larger),
+        ]
+        .spacing(theme::S2)
+        .align_y(Alignment::Center)
         .into()
     }
 
@@ -739,20 +930,94 @@ impl Brokkr {
                 .style(style)
                 .on_press(Message::LinkOpened(link.to_string()))
         };
-        let heading = row![
-            column![
+        // **Beside the words where there is room, and under them where there
+        // is not.** As one row this heading came apart in a narrow window. A
+        // row measures its shrink-sized children first and gives a child that
+        // fills whatever they leave (`iced_core-0.14.0/src/layout/flex.rs:
+        // 99-141`, `:191-245`), so the two buttons took what they wanted and
+        // the words had the rest. In the launch window at 200%, a layout 512
+        // wide and a heading 230 wide, the rest was 7.5 pixels. A word does
+        // not break, so the title stood three lines tall, the subtitle one
+        // word to a line, and "Join TinkerAtlas" was drawn on top of both. At
+        // 175% the words had 52 pixels and it was the same picture. That
+        // window is what pressing `A+` four times on this card makes, and
+        // pressing `A+` on this card is what somebody who cannot read it does
+        // first.
+        //
+        // **Under, because no way of sharing the line fits.** The title's
+        // longest word is about 121 pixels and the narrower button 118: 245
+        // with the gap, in 230. That rules out a fill portion for each side
+        // and a cap on either, which only move the squeeze from the words to
+        // the buttons.
+        //
+        // **`responsive`, because it is the one thing here that is told a
+        // width.** The application holds none for its window: `viewport_size`
+        // is the 3D view's. A wrapping row would have been the better tool,
+        // since it measures where this compares a width with a constant, but
+        // it offers every child the whole line and packs each line from the
+        // left (`iced_widget-0.14.2/src/row.rs:419`, `:452-480`). It cannot
+        // put the buttons at the far end of a line they share with the words,
+        // so it would have moved them in every window where this heading was
+        // already right. `responsive` hands its closure the width the heading
+        // is given (`responsive.rs:85-88`), and at [`HEADING_ROW_PX`] or more
+        // the closure builds the row exactly as it always was.
+        //
+        // **Its height is `Shrink`, and has to be.** It fills both ways unless
+        // told otherwise (`responsive.rs:44-45`), and a column or a row that
+        // is handed a child filling downwards fills downwards itself
+        // (`column.rs:148-149`, `row.rs:139-140`), all the way up to the
+        // scrollable every card sits in, which offers its content a height
+        // without end (`scrollable.rs:448-459`). Left to fill, this heading
+        // came out with a title of no height, and the card under it stopped
+        // scrolling in a window too short to hold it. Shrinking, it is as
+        // tall as what it built (`responsive.rs:97`).
+        //
+        // **Under the words the buttons keep to the right-hand end**, where
+        // the row has them, and that is geometry and not taste. A second
+        // press of `A+` with the pointer left where it was comes down on this
+        // heading a little right of the card's middle; see the scale control
+        // below. Buttons set from the left are what it would find there.
+        // Both were laid out and pressed: every window from 560 by 400 to
+        // 1700 by 2000 in steps of 40, with articles loaded, each step of the
+        // scale, the middle of `A+` and its four corners. With the buttons
+        // at the left the second press opened a web page in 227 of those
+        // windows, nearly square ones among them and from the middle of the
+        // button. At the right it did in 27, each a fifth taller than it is
+        // wide or more, and only from one corner. The row by itself, before
+        // it could change shape, did in 279.
+        let heading = responsive(move |given| {
+            let words = column![
                 text("Welcome to BrokkrSculpt").size(theme::TITLE_SIZE).color(theme::TEXT),
                 text("A sculpting tool for people who print what they make.")
                     .size(theme::TEXT_SIZE)
                     .color(theme::TEXT_DIM),
             ]
-            .spacing(theme::S1)
-            .width(Length::Fill),
-            atlas("Join TinkerAtlas", crate::articles::JOIN_URL, theme::tool_button_active),
-            atlas("Visit TinkerAtlas", crate::articles::VISIT_URL, theme::tool_button),
-        ]
-        .spacing(theme::S2)
-        .align_y(Alignment::Center);
+            .spacing(theme::S1);
+            let join =
+                atlas("Join TinkerAtlas", crate::articles::JOIN_URL, theme::tool_button_active);
+            let visit = atlas("Visit TinkerAtlas", crate::articles::VISIT_URL, theme::tool_button);
+            if given.width >= HEADING_ROW_PX {
+                row![words.width(Length::Fill), join, visit]
+                    .spacing(theme::S2)
+                    .align_y(Alignment::Center)
+                    .into()
+            } else {
+                // The buttons wrap as well, and for the same reason: side by
+                // side they are 245 pixels, and at 200% there are 230. A
+                // wrapping row lines its rows up with one another and no more
+                // (`row.rs:489-522`), so the container is what takes them to
+                // the end of the heading.
+                column![
+                    words,
+                    container(row![join, visit].spacing(theme::S2).wrap().align_x(Alignment::End))
+                        .width(Length::Fill)
+                        .align_x(Alignment::End),
+                ]
+                .spacing(theme::S2)
+                .into()
+            }
+        })
+        .height(Length::Shrink);
 
         let right = column![
             heading,
@@ -849,9 +1114,20 @@ impl Brokkr {
                 .label("Check for updates")
                 .on_toggle(Message::UpdateCheckSet)
                 .text_size(theme::TEXT_SIZE_SMALL),
-            space::horizontal(),
-            update,
-            space::horizontal(),
+            // **The offer fills, so that Close is measured before it.** Between
+            // two spaces and shrink-sized it was measured ahead of Close, by
+            // the rule given above, and its label is a sentence too. With a
+            // build on offer in a window 585 wide it took all but 4 pixels of
+            // what the ticks had left, and at 512 all of it: Close was laid
+            // out in no width, its one word drawn past the edge of the card.
+            // Those are the launch window at 175% and 200%. A child that
+            // fills is measured after every child that does not
+            // (`iced_core-0.14.0/src/layout/flex.rs:99-141`, `:191-245`), so
+            // Close has its width first and it is the offer that wraps.
+            //
+            // Centred in what is left, which is where the two spaces held it,
+            // so in a window with room for the row nothing has moved.
+            container(update).width(Length::Fill).align_x(Alignment::Center),
             button(text("Close").size(theme::TEXT_SIZE))
                 .padding(Padding {
                     top: theme::S2,
@@ -919,8 +1195,41 @@ impl Brokkr {
         ]
         .spacing(theme::S4);
 
+        // **The interface scale, on the first row of the first screen.** This
+        // card is what a first run shows, and somebody who cannot read it
+        // cannot be sent to a menu to fix that: the control has to be here,
+        // large, before anything that needs reading. First also because the
+        // first row is the one still on screen when the card is taller than
+        // its window and has to scroll.
+        //
+        // **In the centre of the row and not at its right end**, which is
+        // where a control beside a lockup would usually go. Pressing it moves
+        // the layout under a pointer that has not moved, and in a window large
+        // enough to centre this card the card grows about its own middle, so
+        // the pointer is left nearer that middle than the button it pressed.
+        // From the right end that carries a second press down and to the
+        // left, onto "Visit TinkerAtlas" in the row below, which opens a web
+        // page. From the centre it carries it straight down onto the heading,
+        // which does nothing.
+        //
+        // The lockup and the hint both fill, so they split what the control
+        // leaves equally and that is what centres it: a row measures its
+        // shrink-sized children before the ones that fill
+        // (`iced_core-0.14.0/src/layout/flex.rs:99-139`), so the control's
+        // width is settled first.
+        let head = row![
+            container(lockup).width(Length::Fill),
+            self.interface_scale_stepper(),
+            text(crate::interface::hint())
+                .size(theme::CAPTION_SIZE)
+                .color(theme::TEXT_DIM)
+                .width(Length::Fill),
+        ]
+        .spacing(theme::S4)
+        .align_y(Alignment::Center);
+
         let card = container(
-            column![lockup, row![left, right].spacing(theme::S5), keys, foot,].spacing(theme::S4),
+            column![head, row![left, right].spacing(theme::S5), keys, foot,].spacing(theme::S4),
         )
         .padding(theme::S5)
         // **Wide enough for two article cards side by side**, which is what
@@ -946,7 +1255,14 @@ impl Brokkr {
         let ready = payload.is_some() && !draft.sending;
 
         let preview: Element<'_, Message> = match &payload {
-            Some(report) => scrollable(
+            // With its bar beside the text and not over it. A plain
+            // `scrollable` floats its bar across the content's right-hand ten
+            // pixels, and this content is text wrapped to the full width, so
+            // every full line lost its last character or two under the bar,
+            // in the box whose whole purpose is that it can be read. The
+            // payload nearly always overflows 150 pixels, so the bar was
+            // nearly always there.
+            Some(report) => scroll_to_fit(
                 text(report.to_json())
                     .size(theme::CAPTION_SIZE)
                     .font(theme::MONO)
@@ -1139,6 +1455,28 @@ impl Brokkr {
             // setting there is, and a second surface for the same state would
             // drift from it.
             TopMenu::Help => column![
+                // **The interface scale's second home**, by the rule the
+                // update tick below states for itself: a control that lives
+                // only on a screen the user can turn off is not a control.
+                // Both homes draw the one widget and send the one message.
+                //
+                // First in the menu, because this card hangs from the top left
+                // of the window and its first rows are the ones no window is
+                // too small to show. That is not true of the last rows, and
+                // the scale is the setting somebody raises until things stop
+                // fitting.
+                //
+                // The label is above the buttons and not beside them so that
+                // there is something of this card's own over the row. A
+                // larger interface grows away from the window's top left
+                // corner, so a pointer that has not moved is left above and
+                // to the left of the button it pressed. What a second press
+                // finds there is the number or this line, and not the title
+                // bar the menu hangs from.
+                text("Interface scale").size(theme::TEXT_SIZE_SMALL).color(theme::TEXT),
+                self.interface_scale_stepper(),
+                text(crate::interface::hint()).size(theme::CAPTION_SIZE).color(theme::TEXT_DIM),
+                separator(),
                 text(format!("BrokkrSculpt {}", env!("CARGO_PKG_VERSION")))
                     .size(theme::TEXT_SIZE_SMALL)
                     .color(theme::TEXT),
@@ -1227,9 +1565,40 @@ impl Brokkr {
             TopMenu::Help => 148.0,
         };
 
-        container(
-            container(body).padding(theme::S2).width(Length::Fixed(190.0)).style(theme::menu_card),
-        )
+        // **Opaque, over the card and nothing else.** A press on a part of the
+        // card that is not a button -- a caption, a separator, the gap between
+        // two entries -- used to travel on to whatever was underneath: the
+        // viewport, where an open menu takes the next press as the one that
+        // closes it, or the timeline strip, which stored a view. That mattered
+        // little while every row was a target somebody aimed at. The scale
+        // buttons move the layout under a pointer that stays where it is, so
+        // the second of two presses lands beside the button as often as on it.
+        //
+        // `opaque` captures presses inside its own bounds and only those
+        // (`iced_widget-0.14.2/src/helpers.rs:671-684`), which is the rule
+        // every capture here is held to, and it wraps the card and not the
+        // padding that positions it, so a press beside the menu still closes
+        // it.
+        //
+        // It does one thing more, and that one is not a capture. It answers
+        // for the pointer over the whole of its box (`helpers.rs:686-705`),
+        // and a stack hides the pointer from every layer under one that
+        // answers (`stack.rs:266-273`). So nothing beneath the card sees a
+        // hover or the wheel while the pointer is over it: turning the wheel
+        // over this menu does not zoom the camera behind it, as it does not
+        // over a modal card. Before the card was opaque that was already true
+        // over each entry, since a button answers too, and untrue over the
+        // captions and the gaps between them.
+        //
+        // The body scrolls for the File menu's sake: with a full list of
+        // recent files it is taller than a small window, and what fell off the
+        // end was Save and every export.
+        container(opaque(
+            container(scroll_to_fit(body))
+                .padding(theme::S2)
+                .width(Length::Fixed(190.0))
+                .style(theme::menu_card),
+        ))
         .padding(Padding { left, top: 0.0, ..Padding::ZERO })
         .into()
     }
@@ -1694,17 +2063,39 @@ impl Brokkr {
             .spacing(theme::S1)
         };
 
+        // **Each label is given its button's whole width and centred in it.**
+        // Four across this menu are 43.5 pixels a button, and 40 once the
+        // menu scrolls and its bar takes 14. A button's own padding is ten
+        // either side, which left a label 23.5, and a word that cannot break
+        // is drawn past the box it is given: "Smooth", 36.7 wide in the
+        // fallback font of the desktop this was seen on, ran out through its
+        // button's edge and into "Linear" beside it, at every interface scale.
+        // With no padding at the sides the label has the whole button, and
+        // its margin is what centring leaves: 3.4 either side of that word,
+        // and 1.6 in the menu that scrolls. Above and below it keeps the
+        // toolkit's own, so the row is the height of every other row of
+        // buttons in the menu.
+        //
+        // The panel's copy of this row, `falloff_row`, has 50.5 a button. There
+        // the same word overruns its padding and stays inside its button, so
+        // that row is as it was.
         let falloff =
             FalloffCurve::ALL.into_iter().fold(row![].spacing(theme::S1), |assembled, curve| {
                 assembled.push(
-                    button(text(curve.label()).size(theme::CAPTION_SIZE))
-                        .width(Length::Fill)
-                        .style(if curve == self.brush.falloff {
-                            theme::tool_button_active
-                        } else {
-                            theme::tool_button
-                        })
-                        .on_press(Message::FalloffChanged(curve)),
+                    button(
+                        text(curve.label())
+                            .size(theme::CAPTION_SIZE)
+                            .width(Length::Fill)
+                            .align_x(Alignment::Center),
+                    )
+                    .padding(Padding { left: 0.0, right: 0.0, ..button::DEFAULT_PADDING })
+                    .width(Length::Fill)
+                    .style(if curve == self.brush.falloff {
+                        theme::tool_button_active
+                    } else {
+                        theme::tool_button
+                    })
+                    .on_press(Message::FalloffChanged(curve)),
                 )
             });
 
@@ -1791,8 +2182,16 @@ impl Brokkr {
         let left = at.x.min((self.viewport_size.x - WIDTH).max(0.0)).max(0.0);
         let top = at.y.min((self.viewport_size.y - HEIGHT).max(0.0)).max(0.0);
 
+        // Scrolling, for the viewport that is shorter than the menu. The clamp
+        // above can only move the card up, and once `top` is zero it has
+        // nothing left to give: the rows past the bottom edge were simply not
+        // drawn. In mask mode those are the generators and the masked split,
+        // and the generators are offered nowhere else.
         container(
-            container(body).padding(theme::S4).width(Length::Fixed(WIDTH)).style(theme::menu_card),
+            container(scroll_to_fit(body))
+                .padding(theme::S4)
+                .width(Length::Fixed(WIDTH))
+                .style(theme::menu_card),
         )
         .padding(Padding { left, top, ..Padding::ZERO })
         .into()
@@ -1826,8 +2225,10 @@ impl Brokkr {
     /// filter the ONE absolute amount slider below them drives. Two columns
     /// rather than one row of four, and not only for the plan's sake: the four
     /// across the 178 px this block gets is 44 px a button, and "Sharpen" does
-    /// not fit in it -- the falloff row above gets away with the same layout
-    /// because its longest label is a character shorter.
+    /// not fit in it -- the falloff row above is four across all the same, and
+    /// did not get away with it either: "Smooth", a character shorter, ran
+    /// into the button beside it until its label was given the whole of its
+    /// own, with no padding at the sides.
     ///
     /// One shared slider rather than four labelled ones, because `const HEIGHT`
     /// is sized once for the whole block and four of them is 160 px of it.
@@ -2354,7 +2755,7 @@ impl Brokkr {
                 // makes it free, and a gesture with no control on screen is a
                 // gesture nobody finds.
                 text(
-                    "drag: sculpt\nctrl or alt drag: invert\nshift drag: smooth\nright drag: orbit\nshift right drag: pan\nwheel: zoom\n1-8: brush\nm: mask\nctrl + cut drag or loop: mask it\nhold h: show the mask\nx y z: mirror\n[ ]: radius\nctrl z, ctrl shift z: undo, redo"
+                    "drag: sculpt\nctrl or alt drag: invert\nshift drag: smooth\nright drag: orbit\nshift right drag: pan\nwheel: zoom\n1-8: brush\nm: mask\nctrl + cut drag or loop: mask it\nhold h: show the mask\nx y z: mirror\n[ ]: radius\nctrl z, ctrl shift z: undo, redo\nctrl +, ctrl -, ctrl 0: interface scale"
                 )
                 .size(theme::CAPTION_SIZE)
                 .color(theme::TEXT_MUTE),
@@ -3799,6 +4200,27 @@ const CARD_THUMB_PX: f32 = 120.0;
 /// footer off the screen. The page this mirrors scrolls its article column too.
 const GRID_HEIGHT_PX: f32 = 440.0;
 
+/// How wide the welcome screen's heading has to be given for its two buttons
+/// to sit beside its words, in logical pixels. Given less, they go underneath.
+///
+/// **About where the title would start to wrap beside them.** In the face this
+/// was measured in, the Noto Sans a machine without Inter falls back to, the
+/// title is 237 pixels and the two buttons with the gaps 251, so 488. Narrower
+/// than that the row has to break the title to keep the buttons beside it,
+/// and with the buttons underneath the title has its one line down to 237.
+///
+/// It is a threshold and not a measurement because the widget that chooses is
+/// handed a width and nothing to measure text with, and the margin is what
+/// makes that safe. The row only draws one thing over another once the words
+/// have less than their longest word, about 121 pixels, which is a heading
+/// 372 wide. A face would have to be more than a third wider than this one
+/// for a heading of 500 to get there.
+///
+/// On screen, in the launch window: the heading is 692 wide at 100% and about
+/// 540 at 125%, a row both times and laid out as it always was; from 150%,
+/// where it is about 400, the buttons are underneath.
+const HEADING_ROW_PX: f32 = 500.0;
+
 /// How many article cards sit side by side.
 const GRID_COLUMNS: usize = 2;
 
@@ -3819,6 +4241,10 @@ const AVATAR_ROW_PX: f32 = 28.0;
 ///
 /// The TAIL is kept, because that is the informative end of a path: the leaf
 /// directory says which project, and the root says only that it is on a disk.
+///
+/// The title bar cuts the document's name with this as well, where the tail is
+/// the right end to keep for a second reason: it carries the extension and the
+/// star that says there are unsaved changes.
 fn shorten(text: &str) -> String {
     /// Roughly what fits in the recent column at `TEXT_SIZE_SMALL`.
     const MAX_CHARS: usize = 34;
@@ -3854,20 +4280,1204 @@ fn shorten(text: &str) -> String {
 ///
 /// The window's resize strips are stacked *above* the card in `view`, so they
 /// keep working: reverse traversal reaches them first.
+///
+/// # A card taller than the window scrolls
+///
+/// Every card is a column, and a column that does not fit gives its children
+/// the height still unspent in index order, so the ones that go without are
+/// the last: the welcome screen's Close button and both of its ticks, and the
+/// bug report's Send, Copy and Cancel. That second one is a trap and not an
+/// inconvenience, because Escape deliberately does not dismiss the bug report.
+/// A short window is all it takes, and a larger interface scale makes every
+/// window shorter. So the card sits in [`scroll_to_fit`], and what does not
+/// fit is reached by scrolling to it.
+///
+/// **The container between the scrollable and the card is what keeps the card
+/// centred, and it has to fill.** A scrollable takes its width from its
+/// content when the content fills (`iced_widget-0.14.2/src/scrollable.rs:
+/// 118-130`) and then lays that content out at its own origin, with nowhere to
+/// say "in the middle". The welcome card fills up to a maximum width, so put
+/// straight into the scrollable it would stretch the scrollable across the
+/// window and then sit flush against its left edge. The filling container
+/// takes the stretch instead and centres whatever card it is given, which is
+/// what `align_x` on the scrim used to do.
+///
+/// That container must fill and never shrink to the card. A shrinking
+/// container compresses a child that fills
+/// (`iced_core-0.14.0/src/layout/limits.rs:55-59`, `:160-165`), and the welcome
+/// card would collapse to the natural width of its contents. The scrollable is
+/// therefore as wide as the window, and its bar, when there is one, is at the
+/// window's edge and not the card's.
+///
+/// Vertically the scrollable is only ever as tall as the card or the window,
+/// whichever is less, so the scrim still centres a card that fits exactly
+/// where it always was.
 fn modal_layer<'a>(card: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     opaque(
-        container(card)
+        container(scroll_to_fit(container(card).width(Length::Fill).align_x(Alignment::Center)))
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(Alignment::Center)
             .align_y(Alignment::Center)
             .style(theme::scrim),
     )
 }
 
+/// Let content scroll when it is taller than the room it is given, and cost
+/// nothing when it is not.
+///
+/// The one way every card and menu that can outgrow its window is made to
+/// scroll, so they all behave alike: the modal cards, the two menus that drop
+/// from the title bar and the tool's own menu at the cursor. The bug report's
+/// preview of what it sends is the one box of a fixed height that uses it, for
+/// the embedded bar described next.
+///
+/// **The bar is embedded, which is what `spacing` asks for, and that is why
+/// this is safe to wrap around things that nearly always fit.** A floating bar
+/// is drawn over the content's right-hand ten pixels. An embedded one is given
+/// room beside the content instead, and only while the content overflows
+/// (`iced_widget-0.14.2/src/scrollable.rs:475-535`): content that fits is laid
+/// out at the full width, exactly as it was before it was wrapped.
+///
+/// The wheel is the other thing a wrapper could have taken, and does not. A
+/// scrollable captures a wheel event only when it actually scrolled
+/// (`scrollable.rs:880-898`), so content that fits never keeps the wheel for
+/// itself.
+///
+/// Whether the wheel then reaches the camera is not decided here. It is
+/// decided by what the scrollable sits in, because a layer of a stack that
+/// answers for the pointer hides it from every layer underneath
+/// (`stack.rs:266-273`):
+///
+/// * the tool's own menu lets the wheel through over a caption or a gap, and
+///   not over one of its buttons, which answer for the pointer themselves;
+/// * the two menus that drop from the title bar and every modal card are
+///   `opaque`, which answers over the whole of its box
+///   (`helpers.rs:686-705`). Over those the wheel goes nowhere unless the
+///   content scrolls.
+fn scroll_to_fit<'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> iced::widget::Scrollable<'a, Message> {
+    scrollable(content).spacing(theme::S1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use iced::advanced::Layout;
+    use iced::advanced::layout::{Limits, Node};
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::{self, Operation, Tree};
+    use iced::{Rectangle, Size, Vector};
+
+    use crate::message::{PointerButton, PointerEvent};
+
+    fn app() -> Brokkr {
+        Brokkr::with_tablet(crate::tablet::Tablet::inert())
+    }
+
+    fn update(app: &mut Brokkr, message: Message) {
+        drop(app.update(message));
+    }
+
+    /// A renderer with no window and no GPU behind it.
+    ///
+    /// iced's software renderer, asked for by name so that the GPU one is
+    /// never tried (`iced_renderer-0.14.0/src/fallback.rs:685-699`,
+    /// `iced_wgpu-0.14.0/src/lib.rs:918-920`). Text is measured by code the
+    /// two renderers share, and in the font the window asks for: `main` hands
+    /// iced `theme::FONT` as its default, and so does this. With the
+    /// toolkit's own default instead, the two resolved to different faces on
+    /// a machine that has no Inter -- Open Sans here and the first fallback
+    /// in the window -- and every wrap in these tests was measured in a face
+    /// the application never draws with. It needs neither a display nor a
+    /// GPU from the machine the suite runs on.
+    ///
+    /// **Nothing here ever draws.** These tests say where things are and what
+    /// a press reaches. They say nothing about how anything looks, and a
+    /// layout is only as wide as the fonts on the machine that made it. So a
+    /// number asserted below comes from a token, a fixed size or the box the
+    /// layout itself gave a neighbour, and never from the width of a word or
+    /// from how many lines a label took: a machine with no text font at all
+    /// measures every glyph as a blank an em wide, and a label that is one
+    /// line everywhere else wraps to two there.
+    fn renderer() -> iced::Renderer {
+        pollster::block_on(<iced::Renderer as Headless>::new(
+            theme::FONT,
+            iced::Pixels(theme::TEXT_SIZE),
+            Some("tiny-skia"),
+        ))
+        .expect("the software renderer needs no adapter")
+    }
+
+    /// Everything a laid-out tree says about itself that these tests read:
+    /// each run of text with the box it was given, and each scrollable with
+    /// its own box, the box of what is inside it and how far it is scrolled.
+    ///
+    /// Gathered by walking the tree with an `Operation`, which is the one way
+    /// iced lets anything outside a widget ask where it ended up. The text is
+    /// the handle: a button is found by its label, so a test names the thing a
+    /// user would name and does not count children to reach it.
+    #[derive(Default)]
+    struct Found {
+        texts: Vec<(String, Rectangle)>,
+        scrollables: Vec<(Rectangle, Rectangle)>,
+        /// How far each of `scrollables` is scrolled, in the same order.
+        scrolled: Vec<Vector>,
+    }
+
+    impl Operation for Found {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _id: Option<&widget::Id>, bounds: Rectangle, text: &str) {
+            self.texts.push((text.to_string(), bounds));
+        }
+
+        fn scrollable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            bounds: Rectangle,
+            content_bounds: Rectangle,
+            translation: Vector,
+            _state: &mut dyn widget::operation::Scrollable,
+        ) {
+            self.scrollables.push((bounds, content_bounds));
+            self.scrolled.push(translation);
+        }
+    }
+
+    impl Found {
+        /// The box of the one run of text that reads exactly `label`.
+        fn text(&self, label: &str) -> Rectangle {
+            let matches: Vec<Rectangle> = self
+                .texts
+                .iter()
+                .filter(|(text, _)| text == label)
+                .map(|(_, bounds)| *bounds)
+                .collect();
+            assert_eq!(matches.len(), 1, "{label:?} is drawn {} times", matches.len());
+            matches[0]
+        }
+
+        /// The scrollable whose content holds `inside`, and is `width` wide.
+        fn scrollable_around(&self, inside: Rectangle, width: f32) -> (Rectangle, Rectangle) {
+            let holds = |content: &Rectangle| {
+                content.x <= inside.x
+                    && content.y <= inside.y
+                    && inside.x + inside.width <= content.x + content.width + 0.01
+                    && inside.y + inside.height <= content.y + content.height + 0.01
+            };
+            let matches: Vec<(Rectangle, Rectangle)> = self
+                .scrollables
+                .iter()
+                .filter(|(bounds, content)| (bounds.width - width).abs() < 0.01 && holds(content))
+                .copied()
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "{} scrollables {width} wide hold {inside:?}: {:?}",
+                matches.len(),
+                self.scrollables
+            );
+            matches[0]
+        }
+
+        /// How far down that same scrollable is scrolled.
+        fn scrolled_around(&self, inside: Rectangle, width: f32) -> f32 {
+            let found = self.scrollable_around(inside, width);
+            let at = self
+                .scrollables
+                .iter()
+                .position(|each| *each == found)
+                .expect("it was found a moment ago");
+            self.scrolled[at].y
+        }
+    }
+
+    /// Lay an element out in a window of `window` layout pixels, and hand back
+    /// the layout with everything [`Found`] in it.
+    fn laid_out(element: &mut Element<'_, Message>, window: Size) -> (Node, Found) {
+        let mut tree = Tree::new(&*element);
+        laid_out_through(&mut tree, element, window)
+    }
+
+    /// The same, through a tree that is already there, reconciled with the
+    /// element first.
+    ///
+    /// **This is what the window does between one update and the next**: it
+    /// keeps the tree and diffs the new view into it
+    /// (`iced_runtime-0.14.0/src/user_interface.rs:100-101`), and that is how
+    /// a widget's state outlives the view that made it. A test that builds a
+    /// fresh tree for every view can never see state carried from one to the
+    /// next, whether it should have been or not.
+    fn laid_out_through(
+        tree: &mut Tree,
+        element: &mut Element<'_, Message>,
+        window: Size,
+    ) -> (Node, Found) {
+        let renderer = renderer();
+        tree.diff(&*element);
+        let node =
+            element.as_widget_mut().layout(tree, &renderer, &Limits::new(Size::ZERO, window));
+        let mut found = Found::default();
+        element.as_widget_mut().operate(tree, Layout::new(&node), &renderer, &mut found);
+        (node, found)
+    }
+
+    /// Send mouse events to an element laid out in `window`, one after
+    /// another through one widget tree, and return what each published and
+    /// whether each was captured.
+    ///
+    /// One tree for the whole sequence, because a button only fires on a
+    /// release that follows its own press.
+    fn sent(
+        element: &mut Element<'_, Message>,
+        window: Size,
+        events: &[(iced::mouse::Event, iced::Point)],
+    ) -> Vec<(Vec<Message>, bool)> {
+        let renderer = renderer();
+        let mut tree = Tree::new(&*element);
+        let node =
+            element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, window));
+        events
+            .iter()
+            .map(|(event, at)| {
+                let mut published = Vec::new();
+                let mut shell = iced::advanced::Shell::new(&mut published);
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Mouse(*event),
+                    Layout::new(&node),
+                    iced::mouse::Cursor::Available(*at),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut shell,
+                    &Rectangle::with_size(window),
+                );
+                let captured = shell.is_event_captured();
+                (published, captured)
+            })
+            .collect()
+    }
+
+    const PRESS: iced::mouse::Event = iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left);
+    const RELEASE: iced::mouse::Event =
+        iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left);
+
+    fn centre(of: Rectangle) -> iced::Point {
+        iced::Point::new(of.x + of.width / 2.0, of.y + of.height / 2.0)
+    }
+
+    /// The window the whole scale was bounded against: a 1366x768 laptop at
+    /// the largest step, which is 683x384 layout pixels.
+    const SMALL: Size = Size { width: 683.0, height: 384.0 };
+
+    /// One line of text at a size, as iced measures it: the size times the
+    /// default line height of 1.3.
+    fn line(size: f32) -> f32 {
+        size * 1.3
+    }
+
+    fn close_to(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    /// Whether a label was given at least one whole line at its size.
+    ///
+    /// **This is what "not squeezed" looks like in a layout.** A column that
+    /// does not fit hands its last children whatever height is left, which is
+    /// none, and a label laid out in no height has a box with no height. At
+    /// least, and not exactly, because a label may honestly wrap to a second
+    /// line under a wider font than this machine's.
+    fn has_a_whole_line(label: Rectangle, size: f32) -> bool {
+        label.height >= line(size) - 0.01
+    }
+
+    /// **Minimise, maximise and close keep their size and their place whatever
+    /// the file is called**, and the bar they sit in stays a bar.
+    ///
+    /// The three controls were the last children of one flat row, behind a
+    /// name drawn whole and a status that wrapped without limit. A row gives
+    /// its shrink-sized children the width still unspent in index order, so a
+    /// name long enough left them none, and on an undecorated window that is
+    /// no way to close it. Laid out that way with the name and the status
+    /// below, in a window 683 wide, the bar came to 360 pixels tall and Close
+    /// to 10.7 wide; at 512 wide minimise was 6.3 wide and the other two had
+    /// no width at all.
+    ///
+    /// The positions are written out from the bar's own tokens -- eight pixels
+    /// of padding on the right, a 14 pixel icon with seven either side, twelve
+    /// between buttons -- and are the same with a sixty-character name in a
+    /// narrow window as with `untitled` in a wide one, measured from the right
+    /// edge. That the two agree is the whole claim. None of it depends on how
+    /// wide this machine's fonts are: the controls are measured before any
+    /// text is.
+    #[test]
+    fn a_long_name_cannot_take_the_window_controls_off_the_title_bar() {
+        fn controls(app: &Brokkr, width: f32) -> (Vec<(f32, f32)>, f32) {
+            let mut header = app.header();
+            let (node, _) = laid_out(&mut header, Size::new(width, 768.0));
+            // The bar is the header's one child, and the controls are the last
+            // three of the bar's four.
+            let bar = Layout::new(&node).child(0);
+            let boxes: Vec<Rectangle> = bar.children().map(|child| child.bounds()).collect();
+            assert_eq!(boxes.len(), 4, "the bar is not one group and three controls");
+            let from_the_right =
+                boxes[1..].iter().map(|b| (width - b.x, b.width)).collect::<Vec<_>>();
+            (from_the_right, node.size().height)
+        }
+        let expected = vec![(116.0, 28.0), (76.0, 28.0), (36.0, 28.0)];
+
+        let mut app = app();
+        let (plain, plain_height) = controls(&app, 1024.0);
+        assert_eq!(plain, expected, "the controls are not where the bar's tokens put them");
+
+        app.project_path = Some(crate::paths::absolute(
+            "models/a-dragon-with-a-name-long-enough-to-run-past-the-bar-v12.brokkr",
+        ));
+        app.unsaved = true;
+        assert!(app.document_name().chars().count() >= 60, "the fixture's name is not long");
+        for width in [1024.0, 512.0, 360.0] {
+            let (long, height) = controls(&app, width);
+            assert_eq!(long, expected, "a long name moved or squeezed a control at {width} wide");
+            assert!(
+                close_to(height, plain_height),
+                "a long name made the bar {height} tall at {width} wide, not {plain_height}"
+            );
+        }
+
+        // The name as it is drawn: cut to 34 characters, the tail kept, with
+        // the star that says there is unsaved work still on the end. A name
+        // kept whole on its one line and clipped would satisfy everything
+        // above, and would take nearly twice the width out of what is left
+        // for the status.
+        {
+            let mut header = app.header();
+            let (_, found) = laid_out(&mut header, Size::new(1024.0, 768.0));
+            // Exactly one run of text reads this, or `text` would panic.
+            let _ = found.text("…h-to-run-past-the-bar-v12.brokkr*");
+            assert!(
+                !found.texts.iter().any(|(text, _)| text.contains("a-dragon-with")),
+                "the name is drawn whole: {:?}",
+                found.texts
+            );
+        }
+
+        // And the status, which wraps: however much there is to say, it moves
+        // no control and the bar is no taller for it.
+        //
+        // At 1024 the status has room to wrap and so has something to be cut
+        // off. At 512, beside this name, it has no width at all -- see
+        // `header` for why that is left -- and the bar is the same height
+        // there without the cap doing anything. That the status does come to
+        // its two lines, and what they are fitted into, is the next test's.
+        app.status = "could not relaunch after the update, and here is why at length. ".repeat(40);
+        for width in [1024.0, 512.0] {
+            let (long, height) = controls(&app, width);
+            assert_eq!(long, expected, "a long status moved or squeezed a control at {width}");
+            assert!(
+                close_to(height, plain_height),
+                "a long status made the bar {height} tall at {width} wide, not {plain_height}"
+            );
+        }
+    }
+
+    /// **A status that wraps leaves the bar the height it was**, and so leaves
+    /// everything under the bar where it was.
+    ///
+    /// The bar took its height from its tallest child. That is the mark, at
+    /// 24 pixels, until the status wraps, and two lines of a caption are 26.
+    /// So the bar was two pixels taller for as long as a sentence too long for
+    /// one line stood in it, and the tool strip, the viewport and the panel
+    /// were all two pixels lower. In a wide window at 100% few sentences are
+    /// that long. At 200% on a 1280x720 screen the layout is 640 wide and
+    /// most of them are: arming the gizmo there put the bar's lower edge six
+    /// device pixels below where the sentence before had left it, and resized
+    /// the viewport by as much.
+    ///
+    /// The first numbers are what the bar has always been with one line in
+    /// it, written out from its tokens as the test above writes its own: six
+    /// of padding above and below a 24 pixel mark, and a control of 14 with
+    /// four either side, centred in that. They are here so that holding the
+    /// bar still for two lines cannot be done by moving it for one.
+    #[test]
+    fn a_status_that_wraps_leaves_the_title_bar_the_height_it_was() {
+        /// The header's height, where Close is in it from top to bottom, and
+        /// the box the status was given.
+        fn bar(app: &Brokkr, width: f32) -> (f32, (f32, f32), Rectangle) {
+            let mut header = app.header();
+            let (node, found) = laid_out(&mut header, Size::new(width, 768.0));
+            let close = Layout::new(&node).child(0).child(3).bounds();
+            (node.size().height, (close.y, close.height), found.text(&app.status))
+        }
+
+        let mut app = app();
+        app.status = "ready".to_string();
+        let (plain, close, one_line) = bar(&app, 1024.0);
+        assert_eq!(plain, 36.0, "the bar is not the height it has always been");
+        assert_eq!(close, (7.0, 22.0), "Close is not where the bar's tokens put it");
+        assert!(
+            close_to(one_line.height, line(theme::CAPTION_SIZE)),
+            "the fixture's short status is not one line: {one_line:?}"
+        );
+        // One line of a caption is 13, centred on the same line as the mark.
+        assert!(
+            close_to(one_line.y, 11.5),
+            "one line of status is not where it has always been: {one_line:?}"
+        );
+        // The group the mark is in: the mark is its tallest child while the
+        // status is one line, so its box is the mark's from top to bottom.
+        {
+            let mut header = app.header();
+            let (node, _) = laid_out(&mut header, Size::new(1024.0, 768.0));
+            let group = Layout::new(&node).child(0).child(0).bounds();
+            assert_eq!(
+                (group.y, group.height),
+                (6.0, 24.0),
+                "the mark is not where it has always been"
+            );
+        }
+
+        // 683 is the window the scale was bounded against, and 640 the one
+        // this was seen in.
+        app.status = "could not relaunch after the update, and here is why at length. ".repeat(40);
+        for width in [1024.0, 683.0, 640.0] {
+            let (height, moved, _) = bar(&app, width);
+            assert!(
+                close_to(height, plain),
+                "a status that wraps made the bar {height} tall at {width} wide, not {plain}"
+            );
+            assert_eq!(moved, close, "a status that wraps moved Close at {width} wide");
+        }
+
+        // And it did wrap, to the two lines it is allowed and both of them
+        // whole. At 1024 it has the width to, on any machine's fonts.
+        let (_, _, wrapped) = bar(&app, 1024.0);
+        assert!(
+            close_to(wrapped.height, 2.0 * one_line.height),
+            "the status was not given two whole lines at 1024 wide, so nothing here wrapped: \
+             {wrapped:?}"
+        );
+    }
+
+    /// **Each falloff label in the tool's menu has the whole width of its
+    /// button**, and the four buttons share the row evenly.
+    ///
+    /// The menu is 210 wide with 12 of padding, so four buttons with a gap of
+    /// four between them are 43.5 each, and 40 once the menu scrolls and its
+    /// bar takes 14. A button keeps ten pixels either side of its label unless
+    /// told otherwise, which left a label 23.5, and a caption that will not
+    /// break is drawn past the box it is given and not squeezed into it.
+    /// "Smooth" is 36.7 wide in the fallback font of the desktop this was seen
+    /// on: it ran through its own button's edge and on into "Linear", at 150%
+    /// and at 200% alike, and "Linear" and "Sharp" ran into their own padding.
+    ///
+    /// Nothing here is the width of a word. What is pinned is what the layout
+    /// gave each label: the button's whole width, edge to edge across the
+    /// row, with the row's gap between one and the next.
+    #[test]
+    fn a_falloff_label_in_the_tool_menu_has_its_whole_button() {
+        let app = app();
+        let mut menu = app.tool_menu(Vec2::ZERO);
+        // Tall enough that the menu fits and has no scrollbar to make room
+        // for.
+        let (_, found) = laid_out(&mut menu, Size::new(1024.0, 1600.0));
+
+        let inside = 210.0 - 2.0 * theme::S4;
+        let each = (inside - 3.0 * theme::S1) / 4.0;
+        let mut left = theme::S4;
+        for curve in FalloffCurve::ALL {
+            let label = found.text(curve.label());
+            assert!(
+                close_to(label.x, left) && close_to(label.width, each),
+                "{:?} was given {} from {}, and its button is {each} from {left}",
+                curve.label(),
+                label.width,
+                label.x
+            );
+            assert!(
+                has_a_whole_line(label, theme::CAPTION_SIZE),
+                "{:?} was squeezed to a height of {}",
+                curve.label(),
+                label.height
+            );
+            left += each + theme::S1;
+        }
+        assert!(
+            close_to(left - theme::S1, 210.0 - theme::S4),
+            "the four buttons do not end at the menu's padding"
+        );
+    }
+
+    /// **The bug report's preview wraps short of its own scrollbar.**
+    ///
+    /// The preview is the exact payload, in a box 150 high that scrolls, and
+    /// it is nearly always taller than that. Its scrollbar floated: iced draws
+    /// a floating bar over the right-hand ten pixels of the content, and the
+    /// content here is text wrapped to the full width. So the last character
+    /// or two of every full line was under the bar, in the one place where
+    /// the point is that the user can read exactly what they are sending.
+    ///
+    /// An embedded bar is given 14 pixels beside the content instead, ten for
+    /// itself and four clear, and the text is wrapped to what is left. Before
+    /// that the scrollable and its content were the same width to the pixel,
+    /// which is the form of this that no font can change.
+    #[test]
+    fn the_report_preview_wraps_short_of_its_own_scrollbar() {
+        let mut app = app();
+        update(&mut app, Message::BugReportOpened);
+        // Long, because a session that has done nothing has little to attach
+        // and the payload of a one-line report fits the box. A real one has
+        // the session's trail in it and never does.
+        app.bug_report.as_mut().expect("the card opened").description =
+            iced::widget::text_editor::Content::with_text(
+                &"the text is too small to read\n".repeat(60),
+            );
+        assert!(app.assemble_report().is_some(), "no description, so no preview");
+
+        // A window the whole card fits in, so that the only scrolling is the
+        // preview's own.
+        let mut view = app.view();
+        let (_, found) = laid_out(&mut view, Size::new(1024.0, 1600.0));
+        let payloads: Vec<Rectangle> = found
+            .texts
+            .iter()
+            .filter(|(text, _)| text.starts_with("{\"product\""))
+            .map(|(_, bounds)| *bounds)
+            .collect();
+        assert_eq!(payloads.len(), 1, "the payload is drawn {} times", payloads.len());
+        let payload = payloads[0];
+
+        // The preview is the scrollable whose content is the payload and
+        // nothing else. The card's own scrollable holds it too, with the rest
+        // of the card.
+        let previews: Vec<(Rectangle, Rectangle)> =
+            found.scrollables.iter().filter(|(_, content)| *content == payload).copied().collect();
+        assert_eq!(previews.len(), 1, "{} scrollables hold just the payload", previews.len());
+        let (bounds, content) = previews[0];
+
+        assert_eq!(bounds.height, 150.0, "the preview is not its fixed height");
+        assert!(
+            content.height > bounds.height,
+            "the payload is only {} tall, so the preview has no scrollbar",
+            content.height
+        );
+        assert!(
+            close_to(bounds.width - content.width, 10.0 + theme::S1),
+            "the payload is {} wide in a preview {} wide: the bar has no room of its own",
+            content.width,
+            bounds.width
+        );
+        assert!(
+            bounds.x + bounds.width <= 1024.0 / 2.0 + 520.0 / 2.0 + 0.01,
+            "the preview runs past the card's column: {bounds:?}"
+        );
+    }
+
+    /// **A card that fits is exactly where it was before cards could scroll**,
+    /// and the scale control is in the middle of the welcome screen's first
+    /// row.
+    ///
+    /// The scrollable every card now sits in takes the full width when its
+    /// content fills, and lays that content out from its own left edge. The
+    /// welcome card fills, so wrapped directly it sat against the left of the
+    /// window: 32 pixels out in the launch window and far worse maximised.
+    /// The first numbers below are the ones that catches. The fixed-width
+    /// card is the control: it never filled, and has to land in the same
+    /// centre by the same route.
+    #[test]
+    fn a_card_that_fits_is_centred_and_the_scale_control_is_centred_in_it() {
+        // The card is the scrim's scrollable's container's one child.
+        fn card(node: &Node) -> Rectangle {
+            Layout::new(node).child(1).child(0).child(0).child(0).bounds()
+        }
+
+        let mut app = app();
+        app.adopt_import(crate::message::Imported {
+            volume: brokkr_core::Volume::new(0.5),
+            report: brokkr_core::voxelise::VoxeliseReport::default(),
+            source: std::path::PathBuf::from("lying-down.obj"),
+            elapsed_ms: 0.0,
+            resting_up: Some(brokkr_core::Facing::Back),
+        });
+        assert!(app.orient_prompt.is_some(), "the fixture raised no card");
+        let mut view = app.view();
+        let (node, _) = laid_out(&mut view, Size::new(1024.0, 768.0));
+        let fixed = card(&node);
+        assert_eq!((fixed.x, fixed.width), (302.0, 420.0), "the 420 card is not centred");
+        assert!(
+            close_to(fixed.y + fixed.height / 2.0, 384.0),
+            "the 420 card is not half way down: {fixed:?}"
+        );
+        drop(view);
+
+        // Tall windows, so that the welcome card fits in both whatever the
+        // fonts on this machine make of its text.
+        let mut app = self::app();
+        app.welcome = true;
+        for (width, left) in [(1024.0, 32.0), (2000.0, 520.0)] {
+            let mut view = app.view();
+            let (node, found) = laid_out(&mut view, Size::new(width, 1600.0));
+            let welcome = card(&node);
+            assert_eq!(
+                (welcome.x, welcome.width),
+                (left, 960.0),
+                "the welcome card is not centred in a window {width} wide"
+            );
+            assert!(
+                close_to(welcome.y + welcome.height / 2.0, 800.0),
+                "the welcome card is not half way down: {welcome:?}"
+            );
+
+            // The control: 44, 6, 56, 6, 44, about the card's own centre line.
+            let centre = width / 2.0;
+            let smaller = found.text("A-");
+            let larger = found.text("A+");
+            assert_eq!((smaller.x, smaller.width), (centre - 78.0, 44.0), "A- is off centre");
+            assert_eq!((larger.x, larger.width), (centre + 34.0, 44.0), "A+ is off centre");
+            let readout = found.text("100%");
+            assert!(
+                close_to(readout.x + readout.width / 2.0, centre),
+                "the readout is not between the buttons: {readout:?}"
+            );
+            // In the card's first row: its padding, and the three pixels the
+            // button keeps above its glyph.
+            assert!(close_to(larger.y, welcome.y + theme::S5 + 3.0), "A+ is not in the first row");
+            assert!(close_to(larger.height, line(theme::TITLE_SIZE)), "A+ is not title sized");
+        }
+    }
+
+    /// **A card taller than its window scrolls, and its last row is whole.**
+    ///
+    /// The bug report with a description typed is the tallest of the fixed
+    /// cards, and the one that was a trap: its buttons are the column's last
+    /// row, a column that does not fit gives its last children nothing, and
+    /// Escape does not close this card.
+    ///
+    /// Three things are pinned. The scrollable is the height of the window
+    /// and no more, with more than that inside it. Each of the three buttons
+    /// has a whole line of text, where the same card laid out without the
+    /// scrollable gave all three a height of nothing. And the card is centred
+    /// in what the scrollbar leaves, the bar being 10 wide and 4 clear of the
+    /// content at the window's edge.
+    #[test]
+    fn a_card_taller_than_its_window_scrolls_and_keeps_its_buttons() {
+        let mut app = app();
+        update(&mut app, Message::BugReportOpened);
+        app.bug_report.as_mut().expect("the card opened").description =
+            iced::widget::text_editor::Content::with_text("the text is too small to read");
+        assert!(app.assemble_report().is_some(), "no description, so no preview and a short card");
+
+        let mut view = app.view();
+        let (node, found) = laid_out(&mut view, SMALL);
+        let cancel = found.text("Cancel");
+        let (bounds, content) = found.scrollable_around(cancel, SMALL.width);
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.height),
+            (0.0, 0.0, SMALL.height),
+            "the card's scrollable is not the window, top to bottom"
+        );
+        assert!(
+            content.height > SMALL.height + 20.0,
+            "the card is only {} tall, so nothing here scrolled",
+            content.height
+        );
+        for label in ["Send", "Copy", "Cancel"] {
+            let button = found.text(label);
+            assert!(
+                has_a_whole_line(button, theme::TEXT_SIZE),
+                "{label} was squeezed to a height of {}",
+                button.height
+            );
+            assert!(
+                button.y + button.height <= content.y + content.height,
+                "{label} is past the end of what scrolls"
+            );
+        }
+
+        let card = Layout::new(&node).child(1).child(0).child(0).child(0).bounds();
+        let beside_the_bar = SMALL.width - 10.0 - theme::S1;
+        assert_eq!(card.width, 520.0 + 2.0 * theme::S5, "the card changed width to fit");
+        assert_eq!(card.x, (beside_the_bar - card.width) / 2.0, "the card is not centred");
+
+        // The control: the same card in a window that holds it does not
+        // scroll and gives the bar no room.
+        let (node, found) = laid_out(&mut view, Size::new(1024.0, 1600.0));
+        let (bounds, content) = found.scrollable_around(found.text("Cancel"), 1024.0);
+        assert_eq!(bounds.height, content.height, "a card that fits was given a scrollbar");
+        let card = Layout::new(&node).child(1).child(0).child(0).child(0).bounds();
+        assert_eq!(
+            card.x,
+            (1024.0 - card.width) / 2.0,
+            "room was left for a bar that is not there"
+        );
+    }
+
+    /// **The welcome screen's scale control stays on screen when the rest of
+    /// the card does not**, and Close is still reachable below it.
+    ///
+    /// This is the first screen a first run shows. With the articles loaded
+    /// it is about twice the height of a small laptop's window at the largest
+    /// step, and the control that undoes that has to be in the part that is
+    /// showing.
+    ///
+    /// The articles are in the fixture because they are what makes it tall:
+    /// their grid is a fixed 440 pixels, more than this window by itself.
+    /// Without them the card measured 366.5 here and fitted.
+    #[test]
+    fn the_welcome_screen_scrolls_with_the_scale_control_still_showing() {
+        let mut app = app();
+        app.welcome = true;
+        app.feed = crate::articles::Feed::Ready(
+            (1..=4)
+                .map(|number| crate::articles::Article {
+                    title: format!("Article {number}"),
+                    link: format!("https://tinkeratlas.com/articles/{number}"),
+                    summary: "What somebody made, and how.".to_string(),
+                    date: "2026-12-01".to_string(),
+                    thumbnail: None,
+                })
+                .collect(),
+        );
+        let mut view = app.view();
+        let (_, found) = laid_out(&mut view, SMALL);
+
+        let close = found.text("Close");
+        let (bounds, content) = found.scrollable_around(close, SMALL.width);
+        assert_eq!(bounds.height, SMALL.height, "the welcome card's scrollable is not the window");
+        assert!(content.height > SMALL.height, "the welcome card fitted, so nothing scrolled");
+        assert!(has_a_whole_line(close, theme::TEXT_SIZE), "Close was squeezed: {close:?}");
+
+        for label in ["A-", "A+"] {
+            let button = found.text(label);
+            assert!(
+                button.y >= 0.0 && button.y + button.height <= 60.0,
+                "{label} is not in the first sixty pixels of the window: {button:?}"
+            );
+            assert_eq!(button.width, 44.0, "{label} was squeezed");
+        }
+    }
+
+    /// **Both menus that drop from the title bar stay inside the window**, the
+    /// File menu by scrolling and the Help menu by putting the scale first.
+    ///
+    /// A full recent list makes the File menu about 500 pixels tall, hanging
+    /// from 40 pixels down a 384 pixel window. What used to be past the edge
+    /// was not drawn: Save, Save As and every export.
+    #[test]
+    fn the_title_bar_menus_stay_inside_a_small_window() {
+        let mut app = app();
+        let mut recent = crate::recent::Recent::load_from(None);
+        for index in 0..10 {
+            recent.record(&crate::paths::absolute(&format!("models/sculpt-{index}.brokkr")));
+        }
+        app.recent = recent;
+
+        // The menu card is 190 wide with 6 of padding, 40 down and 96 across.
+        update(&mut app, Message::TopMenuToggled(TopMenu::File));
+        let mut view = app.view();
+        let (_, found) = laid_out(&mut view, SMALL);
+        let last = found.text("Check the printer");
+        let (bounds, content) = found.scrollable_around(last, 178.0);
+        assert_eq!((bounds.x, bounds.y), (102.0, 46.0), "the File menu moved");
+        assert_eq!(
+            bounds.y + bounds.height,
+            SMALL.height - theme::S2,
+            "the File menu does not end at the window's edge, less its own padding"
+        );
+        assert!(content.height > bounds.height, "the File menu fitted, so nothing scrolled");
+        assert!(
+            has_a_whole_line(last, theme::TEXT_SIZE_SMALL),
+            "the last entry was squeezed: {last:?}"
+        );
+        drop(view);
+
+        // The control, and the reason the recent list matters: without it the
+        // same menu in the same window fits and does not scroll.
+        app.recent = crate::recent::Recent::load_from(None);
+        let mut view = app.view();
+        let (_, found) = laid_out(&mut view, SMALL);
+        let (bounds, content) = found.scrollable_around(found.text("Check the printer"), 178.0);
+        assert_eq!(bounds.height, content.height, "a File menu that fits was made to scroll");
+        drop(view);
+
+        // Help: the label, then the buttons, 148 across.
+        update(&mut app, Message::TopMenuToggled(TopMenu::Help));
+        assert_eq!(app.top_menu, Some(TopMenu::Help));
+        let mut view = app.view();
+        let (_, found) = laid_out(&mut view, SMALL);
+        let label = found.text("Interface scale");
+        assert_eq!((label.x, label.y), (154.0, 46.0), "the scale is not the Help menu's first row");
+        assert!(
+            has_a_whole_line(label, theme::TEXT_SIZE_SMALL),
+            "the label was squeezed: {label:?}"
+        );
+        let smaller = found.text("A-");
+        let larger = found.text("A+");
+        // Directly under the label, wherever the label ends: the column's
+        // spacing, and the three pixels the button keeps above its glyph.
+        // The label's height is read and not assumed to be one line. With no
+        // text font on the machine it is two, and the buttons are then one
+        // line lower and exactly as right.
+        let row = label.y + label.height + theme::S1 + 3.0;
+        assert_eq!((smaller.x, smaller.width), (154.0, 44.0));
+        assert_eq!((larger.x, larger.width), (266.0, 44.0));
+        assert!(close_to(smaller.y, row) && close_to(larger.y, row), "the buttons moved");
+    }
+
+    /// **Whatever replaces a scrolled menu opens at its own top.**
+    ///
+    /// A card and both title bar menus are each one scrollable to the widget
+    /// tree, and a tree keeps a widget's state while the same kind of widget
+    /// stays at the same place. When they shared a place, a menu scrolled to
+    /// its end handed the distance on to whatever one press put there
+    /// instead. "Welcome screen", pressed at the foot of a Help menu in a
+    /// short window, raised the welcome card scrolled as far as the menu had
+    /// been, with its first row -- the scale control -- above the top of the
+    /// window.
+    ///
+    /// **One tree is carried through, as the window carries it.** With a
+    /// fresh tree for each view there is no state to inherit and this passes
+    /// whatever the layers are. The first assertion of each half is that the
+    /// menu did scroll, and the third is that what replaced it had room to
+    /// stay scrolled: without both, a zero proves nothing.
+    #[test]
+    fn whatever_replaces_a_scrolled_menu_opens_at_its_own_top() {
+        // Short enough that the Help menu scrolls, with nothing else changed.
+        const SHORT: Size = Size { width: 683.0, height: 280.0 };
+        const TO_THE_END: iced::mouse::Event = iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -100.0 },
+        };
+
+        /// Turn the wheel a long way down over `at`, through the tree the
+        /// window would be holding.
+        fn scroll_to_the_end(tree: &mut Tree, view: &mut Element<'_, Message>, at: iced::Point) {
+            let renderer = renderer();
+            let node =
+                view.as_widget_mut().layout(tree, &renderer, &Limits::new(Size::ZERO, SHORT));
+            let mut published = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut published);
+            view.as_widget_mut().update(
+                tree,
+                &iced::Event::Mouse(TO_THE_END),
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(at),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(SHORT),
+            );
+        }
+
+        // Help, scrolled to its end, and then the welcome screen from it.
+        let mut app = app();
+        update(&mut app, Message::TopMenuToggled(TopMenu::Help));
+        let mut view = app.view();
+        let mut tree = Tree::new(&view);
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        let label = found.text("Interface scale");
+        scroll_to_the_end(&mut tree, &mut view, centre(label));
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        assert!(
+            found.scrolled_around(label, 178.0) > 20.0,
+            "the Help menu did not scroll, so it has nothing to hand on"
+        );
+        drop(view);
+
+        update(&mut app, Message::WelcomeOpened);
+        assert!(app.welcome && app.top_menu.is_none(), "the fixture did not swap the two");
+        let mut view = app.view();
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        let larger = found.text("A+");
+        let (bounds, content) = found.scrollable_around(larger, SHORT.width);
+        assert!(
+            content.height > bounds.height + 20.0,
+            "the welcome card fits, so it could not have stayed scrolled"
+        );
+        assert_eq!(
+            found.scrolled_around(larger, SHORT.width),
+            0.0,
+            "the welcome card opened scrolled by what the Help menu left behind"
+        );
+        drop(view);
+
+        // File, scrolled to its end, and then Help beside it.
+        let mut app = self::app();
+        let mut recent = crate::recent::Recent::load_from(None);
+        for index in 0..10 {
+            recent.record(&crate::paths::absolute(&format!("models/sculpt-{index}.brokkr")));
+        }
+        app.recent = recent;
+        update(&mut app, Message::TopMenuToggled(TopMenu::File));
+        let mut view = app.view();
+        let mut tree = Tree::new(&view);
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        let last = found.text("Check the printer");
+        scroll_to_the_end(&mut tree, &mut view, iced::Point::new(last.x + 20.0, 120.0));
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        assert!(
+            found.scrolled_around(last, 178.0) > 20.0,
+            "the File menu did not scroll, so it has nothing to hand on"
+        );
+        drop(view);
+
+        update(&mut app, Message::TopMenuToggled(TopMenu::Help));
+        assert_eq!(app.top_menu, Some(TopMenu::Help), "the fixture did not swap the two");
+        let mut view = app.view();
+        let (_, found) = laid_out_through(&mut tree, &mut view, SHORT);
+        let label = found.text("Interface scale");
+        let (bounds, content) = found.scrollable_around(label, 178.0);
+        assert!(
+            content.height > bounds.height + 20.0,
+            "the Help menu fits, so it could not have stayed scrolled"
+        );
+        assert_eq!(
+            found.scrolled_around(label, 178.0),
+            0.0,
+            "the Help menu opened scrolled by what the File menu left behind"
+        );
+    }
+
+    /// **The tool's own menu scrolls inside a viewport shorter than it is.**
+    ///
+    /// In mask mode it ends with the generators and the masked split, and the
+    /// generators are offered nowhere else. In a small window at the largest
+    /// scale the viewport is about 300 pixels of a menu nearly twice that.
+    #[test]
+    fn the_tool_menu_scrolls_inside_a_short_viewport() {
+        let mut app = app();
+        update(&mut app, Message::ToolChanged(Tool::Mask));
+
+        // Where the viewport really is in this window, so the menu is opened
+        // by a press that could have happened.
+        let mut view = app.view();
+        let (node, _) = laid_out(&mut view, SMALL);
+        // body, its second row, that row's middle column, the scene under the
+        // timeline.
+        let viewport = Layout::new(&node).child(0).child(1).child(1).child(1).bounds();
+        drop(view);
+        assert!(
+            viewport.width > 200.0 && viewport.height > 200.0 && viewport.height < 400.0,
+            "that is not the viewport: {viewport:?}"
+        );
+
+        let size = iced::Vector::new(viewport.width, viewport.height);
+        let position = iced::Vector::new(size.x / 2.0, size.y / 2.0);
+        update(
+            &mut app,
+            Message::Pointer(PointerEvent::Pressed {
+                button: PointerButton::Right,
+                position,
+                size,
+            }),
+        );
+        update(&mut app, Message::Pointer(PointerEvent::Released { button: PointerButton::Right }));
+        assert!(app.menu.is_some(), "the right click did not open the tool menu");
+
+        let mut view = app.view();
+        let (_, found) = laid_out(&mut view, SMALL);
+        let last = found.text("Split off the mask");
+        // 210 wide with 12 of padding.
+        let (bounds, content) = found.scrollable_around(last, 186.0);
+        assert!(content.height > bounds.height, "the menu fitted, so nothing scrolled");
+        assert!(
+            close_to(bounds.y, viewport.y + theme::S4)
+                && close_to(bounds.y + bounds.height, viewport.y + viewport.height - theme::S4),
+            "the menu is not the height of the viewport, less its padding: {bounds:?} in \
+             {viewport:?}"
+        );
+        assert!(
+            bounds.x >= viewport.x && bounds.x + bounds.width <= viewport.x + viewport.width,
+            "the menu hangs off the side of the viewport: {bounds:?} in {viewport:?}"
+        );
+        assert!(
+            has_a_whole_line(last, theme::CAPTION_SIZE),
+            "the last row of the menu was squeezed: {last:?}"
+        );
+    }
+
+    /// **A press on a menu's card stops at the card**, and a press on the
+    /// scale buttons does what the button says and nothing else.
+    ///
+    /// The card used to be a plain container, which forwards a press it has
+    /// no use for. Beside a caption that meant the timeline strip under the
+    /// card stored a view, or the viewport under it took the press as the one
+    /// that closes the menu. The scale buttons made that matter: each press
+    /// moves the layout under a pointer that stays where it is, so the next
+    /// press is as likely to land beside a button as on it.
+    ///
+    /// Each "nothing happened" has its control, at the same point with the
+    /// menu shut, so the point is seen to be over something that listens.
+    ///
+    /// **The wheel stops at the card as well**, and by a different route: it
+    /// is not captured, the viewport is simply never shown a pointer that is
+    /// over an opaque layer above it. So the camera does not zoom behind an
+    /// open menu, as it does not behind a modal card.
+    #[test]
+    fn a_press_on_the_help_menu_goes_no_further_than_the_menu() {
+        use crate::interface::ScaleStep;
+
+        const WHEEL: iced::mouse::Event = iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        };
+
+        let window = Size::new(1024.0, 768.0);
+        let stored_a_view =
+            |published: &[Message]| published.iter().any(|m| matches!(m, Message::TimelinePressed));
+        let reached_the_viewport = |published: &[Message]| {
+            published.iter().any(|m| matches!(m, Message::Pointer(PointerEvent::Pressed { .. })))
+        };
+        let zoomed = |published: &[Message]| {
+            published.iter().any(|m| matches!(m, Message::Pointer(PointerEvent::Scrolled { .. })))
+        };
+
+        let mut app = app();
+        update(&mut app, Message::TopMenuToggled(TopMenu::Help));
+        let mut view = app.view();
+        let (_, found) = laid_out(&mut view, window);
+
+        // Two places inside the card with nothing on them: beside the first
+        // caption, which is over the timeline strip, and beside the licence
+        // line, which is over the viewport. And one beside the card, 190 wide,
+        // on the same line.
+        let label = found.text("Interface scale");
+        let licence = found.text("AGPL-3.0-only");
+        let over_the_timeline = iced::Point::new(label.x + 160.0, centre(label).y);
+        let over_the_viewport = iced::Point::new(licence.x + 160.0, centre(licence).y);
+        let beside_the_card = iced::Point::new(licence.x + 260.0, centre(licence).y);
+
+        for (what, at) in [("the timeline", over_the_timeline), ("the viewport", over_the_viewport)]
+        {
+            let (published, captured) = sent(&mut view, window, &[(PRESS, at)]).remove(0);
+            assert!(captured, "a press on the card, over {what}, was not captured");
+            assert!(published.is_empty(), "a press on the card reached {what}: {published:?}");
+        }
+
+        // Beside the card the press still goes through, which is how a menu
+        // is closed by clicking away from it.
+        let (published, _) = sent(&mut view, window, &[(PRESS, beside_the_card)]).remove(0);
+        assert!(reached_the_viewport(&published), "a press beside the menu went nowhere");
+
+        // The wheel, at the same two points: nothing behind the card, and the
+        // camera beside it.
+        let (published, _) = sent(&mut view, window, &[(WHEEL, over_the_viewport)]).remove(0);
+        assert!(published.is_empty(), "the wheel over the card reached {published:?}");
+        let (published, _) = sent(&mut view, window, &[(WHEEL, beside_the_card)]).remove(0);
+        assert!(zoomed(&published), "the wheel beside the menu went nowhere: {published:?}");
+
+        // The button that can step sends its step, once, on the release.
+        let larger = centre(found.text("A+"));
+        let mut click = sent(&mut view, window, &[(PRESS, larger), (RELEASE, larger)]);
+        let (on_release, _) = click.remove(1);
+        let (on_press, captured) = click.remove(0);
+        assert!(captured && on_press.is_empty(), "the press itself did something: {on_press:?}");
+        assert!(
+            matches!(on_release[..], [Message::InterfaceScaleStepped(ScaleStep::Larger)]),
+            "A+ sent {on_release:?}"
+        );
+
+        // The one that cannot -- this is the default scale, so there is
+        // nothing smaller -- sends nothing, and the press still stops here.
+        let smaller = centre(found.text("A-"));
+        let mut click = sent(&mut view, window, &[(PRESS, smaller), (RELEASE, smaller)]);
+        let (on_release, _) = click.remove(1);
+        let (on_press, captured) = click.remove(0);
+        assert!(captured, "a press on the unavailable A- fell through the card");
+        assert!(
+            !on_press.iter().chain(&on_release).any(|m| matches!(
+                m,
+                Message::InterfaceScaleStepped(_)
+                    | Message::TimelinePressed
+                    | Message::Pointer(PointerEvent::Pressed { .. })
+            )),
+            "the unavailable A- did something: {on_press:?} {on_release:?}"
+        );
+        drop(view);
+
+        // The controls: the same two points, with no menu over them.
+        update(&mut app, Message::TopMenuToggled(TopMenu::Help));
+        assert_eq!(app.top_menu, None, "the fixture did not close the menu");
+        let mut view = app.view();
+        let (published, _) = sent(&mut view, window, &[(PRESS, over_the_timeline)]).remove(0);
+        assert!(stored_a_view(&published), "that point is not over the timeline: {published:?}");
+        let (published, _) = sent(&mut view, window, &[(PRESS, over_the_viewport)]).remove(0);
+        assert!(reached_the_viewport(&published), "that point is not over the viewport");
+        let (published, _) = sent(&mut view, window, &[(WHEEL, over_the_viewport)]).remove(0);
+        assert!(zoomed(&published), "the wheel at that point does not zoom: {published:?}");
+        drop(view);
+
+        // And at the other end of the table it is A+ that has nothing to
+        // send. Both are clicked, and of the two only the step down arrives.
+        // (A release over a button that is not listening carries on to the
+        // viewport, which hears every release wherever it lands; that is not
+        // a step, and is not counted as one.)
+        for _ in 0..4 {
+            update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        }
+        update(&mut app, Message::TopMenuToggled(TopMenu::Help));
+        let mut view = app.view();
+        let (_, found) = laid_out(&mut view, window);
+        // Exactly one run of text reads this, or `text` would have panicked.
+        let _ = found.text("200%");
+        let larger = centre(found.text("A+"));
+        let smaller = centre(found.text("A-"));
+        let events = [(PRESS, larger), (RELEASE, larger), (PRESS, smaller), (RELEASE, smaller)];
+        let steps: Vec<ScaleStep> = sent(&mut view, window, &events)
+            .into_iter()
+            .flat_map(|(published, _)| published)
+            .filter_map(|message| match message {
+                Message::InterfaceScaleStepped(step) => Some(step),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steps, [ScaleStep::Smaller], "at the largest scale the two buttons sent these");
+    }
+
+    /// **The scrim still swallows a press beside a card**, now that the card
+    /// sits in a scrollable.
+    ///
+    /// The capture is `opaque` around the whole layer. Putting a scrollable
+    /// between it and the card is the kind of edit that moves it inside by
+    /// accident, and then only the card's own height would be modal.
+    #[test]
+    fn a_press_beside_a_card_that_can_scroll_still_stops_at_the_scrim() {
+        let window = Size::new(1024.0, 768.0);
+        let mut app = app();
+        update(&mut app, Message::BugReportOpened);
+
+        let mut view = app.view();
+        let (node, _) = laid_out(&mut view, window);
+        let card = Layout::new(&node).child(1).child(0).child(0).child(0).bounds();
+        // Level with the card and to its left, and then well above it: the
+        // second is outside the scrollable altogether, which is only as tall
+        // as the card.
+        let beside = iced::Point::new(card.x - 60.0, card.y + card.height / 2.0);
+        let above = iced::Point::new(card.x + 20.0, card.y - 60.0);
+        for at in [beside, above] {
+            let (published, captured) = sent(&mut view, window, &[(PRESS, at)]).remove(0);
+            assert!(captured, "a press at {at:?}, beside the card, was not captured");
+            assert!(published.is_empty(), "a press beside the card reached {published:?}");
+        }
+        drop(view);
+
+        // The control: both points are over the viewport, and without the
+        // card a press there is the start of a stroke.
+        update(&mut app, Message::BugReportDismissed);
+        assert!(app.bug_report.is_none(), "the fixture did not close the card");
+        let mut view = app.view();
+        for at in [beside, above] {
+            let (published, _) = sent(&mut view, window, &[(PRESS, at)]).remove(0);
+            assert!(
+                published
+                    .iter()
+                    .any(|m| matches!(m, Message::Pointer(PointerEvent::Pressed { .. }))),
+                "{at:?} is not over the viewport, so it proved nothing: {published:?}"
+            );
+        }
+    }
 
     /// The drop line lands ON the depth it names, not between two depths.
     ///
@@ -3902,5 +5512,362 @@ mod tests {
 
         // And one step per level, so no two depths can draw in the same place.
         assert_eq!(row_content_x(1) - row_content_x(0), INDENT_PER_DEPTH);
+    }
+
+    /// The box a label takes with `width` to itself and nothing beside it: one
+    /// line where that is room for one, and wrapped only as far as the width
+    /// forces where it is not.
+    ///
+    /// **This is how a test says "not squeezed" without knowing a font.** The
+    /// same words at the same size, measured by the same renderer. A label in
+    /// a card that comes to this box was offered that whole width, and one
+    /// that comes to anything narrower or taller was offered less, whatever
+    /// the glyphs on this machine measure.
+    fn alone(label: &str, size: f32, width: f32) -> Size {
+        let mut only: Element<'_, Message> = text(label).size(size).into();
+        let (node, _) = laid_out(&mut only, Size::new(width, f32::INFINITY));
+        node.size()
+    }
+
+    /// **The welcome screen's heading keeps its words whole in a narrow
+    /// window**, by putting its two buttons under them at the right-hand end,
+    /// and in a window with room it is the row it always was.
+    ///
+    /// The row measured the buttons first and gave the words what was left.
+    /// In the launch window at 200%, a layout 512 wide, that was 7.5 pixels:
+    /// the title's box came to 7.5 by 78 where the same title with the
+    /// heading to itself takes 121 by 52, the subtitle's to one word a line,
+    /// and both were drawn out of their boxes and under "Join TinkerAtlas".
+    /// That was seen on screen. At 175%, 585 wide, the words had 52 pixels
+    /// and the title was three lines there as well.
+    ///
+    /// **No two boxes ever overlapped, which is why this compares sizes.** A
+    /// label's box is cut to the width it was offered whatever its glyphs
+    /// need, so the broken heading laid out as four tidy boxes side by side
+    /// and only drew as a pile. What gives it away is a box smaller than the
+    /// words in it. So every label here has to come to the box it takes
+    /// [`alone`] in the width it should have been offered, and a label that
+    /// does, in a box that touches no other, is drawn over nothing.
+    ///
+    /// Each width is laid out with the articles and without. The articles
+    /// make the card scroll, and the scrollbar takes fourteen pixels from the
+    /// heading: 230 and 244 at 200%, and the two buttons side by side are 245
+    /// in the face this was written in, so there the second goes under the
+    /// first. Whether it does is asked of the boxes and not assumed.
+    ///
+    /// The wide half is every place the row put anything, written out from
+    /// the row's own tokens: the words at the left, "Visit TinkerAtlas"
+    /// ending where the card's padding starts, "Join TinkerAtlas" one gap to
+    /// its left, both centred on the words. It held before the heading could
+    /// change shape, at 100% and at 125%, and has to go on holding.
+    #[test]
+    fn the_welcome_heading_puts_its_buttons_under_its_words_in_a_narrow_window() {
+        const TITLE: &str = "Welcome to BrokkrSculpt";
+        const SUBTITLE: &str = "A sculpting tool for people who print what they make.";
+        const JOIN: &str = "Join TinkerAtlas";
+        const VISIT: &str = "Visit TinkerAtlas";
+
+        /// What the layout says about the heading: the two edges it was given
+        /// to work between, where it ends, and the box of each of its labels.
+        struct Heading {
+            left: f32,
+            right: f32,
+            bottom: f32,
+            title: Rectangle,
+            subtitle: Rectangle,
+            join: Rectangle,
+            visit: Rectangle,
+        }
+
+        impl Heading {
+            fn given(&self) -> f32 {
+                self.right - self.left
+            }
+        }
+
+        /// The launch window at some scale when there are articles to make it
+        /// scroll, and a window tall enough for the whole card when not.
+        fn heading(width: f32, articles: bool) -> Heading {
+            let mut app = app();
+            app.welcome = true;
+            if articles {
+                app.feed = crate::articles::Feed::Ready(
+                    (1..=4)
+                        .map(|number| crate::articles::Article {
+                            title: format!("Article {number}"),
+                            link: format!("https://tinkeratlas.com/articles/{number}"),
+                            summary: "What somebody made, and how.".to_string(),
+                            date: "2026-12-01".to_string(),
+                            thumbnail: None,
+                        })
+                        .collect(),
+                );
+            }
+            let height = if articles { width * 0.75 } else { 1600.0 };
+            let mut view = app.view();
+            let (node, found) = laid_out(&mut view, Size::new(width, height));
+            let card = Layout::new(&node).child(1).child(0).child(0).child(0).bounds();
+
+            // The line under the heading starts at the same left edge and
+            // sits one of the column's gaps below it. The right edge is the
+            // card's, less its padding.
+            let under = found.text("Latest from TinkerAtlas");
+            assert!(
+                close_to(under.x, card.x + theme::S5 + 220.0 + theme::S5),
+                "the right-hand column does not start where the card's sizes put it: {under:?}"
+            );
+            Heading {
+                left: under.x,
+                right: card.x + card.width - theme::S5,
+                bottom: under.y - theme::S3,
+                title: found.text(TITLE),
+                subtitle: found.text(SUBTITLE),
+                join: found.text(JOIN),
+                visit: found.text(VISIT),
+            }
+        }
+
+        /// One of the two buttons, from the box of its label: the label and
+        /// the padding the card puts round it.
+        fn button_around(label: Rectangle) -> Rectangle {
+            Rectangle {
+                x: label.x - theme::S4,
+                y: label.y - theme::S2,
+                width: label.width + 2.0 * theme::S4,
+                height: label.height + 2.0 * theme::S2,
+            }
+        }
+
+        fn the_size_of(found: Rectangle, whole: Size) -> bool {
+            close_to(found.width, whole.width) && close_to(found.height, whole.height)
+        }
+
+        // Narrow: the launch window at 200%, 175% and 150%.
+        for width in [512.0, 585.0, 683.0] {
+            for articles in [true, false] {
+                let at = format!("{width} wide, articles {articles}");
+                let heading = heading(width, articles);
+                let given = heading.given();
+                assert!(given < HEADING_ROW_PX, "{given} is no narrow heading, at {at}");
+
+                // Every label has the whole width, the buttons' less their
+                // padding.
+                assert!(
+                    the_size_of(heading.title, alone(TITLE, theme::TITLE_SIZE, given)),
+                    "the title was squeezed at {at}: {:?}",
+                    heading.title
+                );
+                assert!(
+                    the_size_of(heading.subtitle, alone(SUBTITLE, theme::TEXT_SIZE, given)),
+                    "the subtitle was squeezed at {at}: {:?}",
+                    heading.subtitle
+                );
+                for (label, found) in [(JOIN, heading.join), (VISIT, heading.visit)] {
+                    let whole = alone(label, theme::TEXT_SIZE, given - 2.0 * theme::S4);
+                    assert!(the_size_of(found, whole), "{label} was squeezed at {at}: {found:?}");
+                }
+
+                // The words from the left edge down, and the buttons under
+                // them from the right: side by side where the two fit, and
+                // one under the other where they do not. Either way the last
+                // thing on the last line is Visit, ending where the row ends
+                // it.
+                let title = heading.title;
+                let subtitle = heading.subtitle;
+                let join = button_around(heading.join);
+                let visit = button_around(heading.visit);
+                assert!(close_to(title.x, heading.left), "the title moved at {at}: {title:?}");
+                assert!(
+                    close_to(subtitle.x, heading.left)
+                        && close_to(subtitle.y, title.y + title.height + theme::S1),
+                    "the subtitle is not under the title at {at}: {subtitle:?}"
+                );
+                assert!(
+                    close_to(join.y, subtitle.y + subtitle.height + theme::S2),
+                    "Join is not under the words at {at}: {join:?}"
+                );
+                assert!(
+                    close_to(visit.x + visit.width, heading.right),
+                    "Visit does not end at the card's padding at {at}: {visit:?}"
+                );
+                let beside = join.width + theme::S2 + visit.width <= given;
+                let expected = if beside {
+                    (visit.x - theme::S2, join.y)
+                } else {
+                    (heading.right, join.y + join.height + theme::S2)
+                };
+                assert!(
+                    close_to(join.x + join.width, expected.0) && close_to(visit.y, expected.1),
+                    "Join ends at {} and Visit is {} down, not {expected:?}, at {at}, beside {beside}",
+                    join.x + join.width,
+                    visit.y
+                );
+                // As tall as what is in it, which a heading left to fill
+                // downwards is not: inside the card's scrollable it came out
+                // with a title of no height.
+                assert!(
+                    close_to(heading.bottom, visit.y + visit.height),
+                    "the heading ends at {} and its last button at {}, at {at}",
+                    heading.bottom,
+                    visit.y + visit.height
+                );
+
+                // Inside the heading, and clear of one another.
+                let boxes = [
+                    ("the title", title),
+                    ("the subtitle", subtitle),
+                    (JOIN, join),
+                    (VISIT, visit),
+                ];
+                for (index, (name, each)) in boxes.iter().enumerate() {
+                    assert!(
+                        each.x >= heading.left - 0.01
+                            && each.x + each.width <= heading.right + 0.01,
+                        "{name} leaves the heading at {at}: {each:?}"
+                    );
+                    for (other_name, other) in &boxes[index + 1..] {
+                        assert!(
+                            !each.intersects(other),
+                            "{name} and {other_name} overlap at {at}: {each:?} {other:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Wide: the launch window at 125% and at 100%.
+        for width in [819.0, 1024.0] {
+            for articles in [true, false] {
+                let at = format!("{width} wide, articles {articles}");
+                let heading = heading(width, articles);
+                let given = heading.given();
+                assert!(given >= HEADING_ROW_PX, "{given} is no wide heading, at {at}");
+
+                // The buttons whole, at the far end, one gap apart.
+                for (label, found) in [(JOIN, heading.join), (VISIT, heading.visit)] {
+                    let whole = alone(label, theme::TEXT_SIZE, given);
+                    assert!(the_size_of(found, whole), "{label} was squeezed at {at}: {found:?}");
+                }
+                let join = button_around(heading.join);
+                let visit = button_around(heading.visit);
+                assert!(
+                    close_to(visit.x + visit.width, heading.right),
+                    "Visit does not end at the card's padding at {at}: {visit:?}"
+                );
+                assert!(
+                    close_to(join.x + join.width + theme::S2, visit.x),
+                    "Join is not one gap left of Visit at {at}: {join:?}"
+                );
+
+                // The words in everything the buttons leave, from the left.
+                let title = heading.title;
+                let subtitle = heading.subtitle;
+                let left_over = given - 2.0 * theme::S2 - join.width - visit.width;
+                assert!(
+                    close_to(title.x, heading.left)
+                        && the_size_of(title, alone(TITLE, theme::TITLE_SIZE, left_over)),
+                    "the title is not what the row made it at {at}: {title:?}"
+                );
+                assert!(
+                    close_to(subtitle.x, heading.left)
+                        && close_to(subtitle.y, title.y + title.height + theme::S1)
+                        && the_size_of(subtitle, alone(SUBTITLE, theme::TEXT_SIZE, left_over)),
+                    "the subtitle is not what the row made it at {at}: {subtitle:?}"
+                );
+
+                // The buttons centred on the words, and the heading as tall
+                // as the words, which are the taller.
+                let words_end = subtitle.y + subtitle.height;
+                let middle = (title.y + words_end) / 2.0;
+                for (name, button) in [(JOIN, join), (VISIT, visit)] {
+                    assert!(
+                        close_to(button.y + button.height / 2.0, middle),
+                        "{name} is not centred on the words at {at}: {button:?}"
+                    );
+                }
+                assert!(
+                    close_to(heading.bottom, words_end),
+                    "the heading ends at {} and its words at {words_end}, at {at}",
+                    heading.bottom
+                );
+            }
+        }
+    }
+
+    /// **A build on offer takes nothing from Close.**
+    ///
+    /// The welcome screen's last row is two ticks, the offer and Close. The
+    /// offer was a shrink-sized button ahead of Close in the row, a row hands
+    /// out width in that order, and the offer's label is a sentence. With a
+    /// build on offer in a window 585 wide Close was left 4 pixels, and at
+    /// 512 none: its label was laid out in a box of no width and drawn past
+    /// the edge of the card. Those are the launch window at 175% and 200%,
+    /// and a build on offer is what anybody a release behind sees.
+    ///
+    /// **The comparison is the same row with nothing on offer**, in the same
+    /// window, so what this machine's fonts make of the two ticks does not
+    /// come into it: whatever they leave Close, an offer has to leave it the
+    /// same, in the same place.
+    ///
+    /// And the offer is half way between the second tick and Close, which is
+    /// where the two spaces either side of it used to hold it. In a window
+    /// with room for the row that is the whole of where it was.
+    #[test]
+    fn a_build_on_offer_takes_nothing_from_close() {
+        /// The second tick, Close's label and the offer's, if there is one.
+        fn foot(width: f32, on_offer: bool) -> (Rectangle, Rectangle, Option<Rectangle>) {
+            let mut app = app();
+            app.welcome = true;
+            if on_offer {
+                app.offer = Some(crate::update::Offer {
+                    build: 1044,
+                    running: 1043,
+                    known_bad: false,
+                    requires_reinstall: false,
+                    payload: None,
+                    seq: 1,
+                    key_epoch: 0,
+                });
+            }
+            let mut view = app.view();
+            let (_, found) = laid_out(&mut view, Size::new(width, 1600.0));
+            // The offer's label is the one run of text that names its build.
+            let offers: Vec<Rectangle> = found
+                .texts
+                .iter()
+                .filter(|(text, _)| text.contains("1044"))
+                .map(|(_, bounds)| *bounds)
+                .collect();
+            assert_eq!(offers.len(), usize::from(on_offer), "the offer is drawn {offers:?}");
+            (found.text("Check for updates"), found.text("Close"), offers.first().copied())
+        }
+
+        for width in [512.0, 585.0, 1024.0] {
+            let (_, plain, _) = foot(width, false);
+            let (_, close, _) = foot(width, true);
+            assert!(
+                close_to(close.x, plain.x)
+                    && close_to(close.width, plain.width)
+                    && close_to(close.height, plain.height),
+                "at {width} wide an offer made Close {close:?}, from {plain:?}"
+            );
+        }
+
+        // Where the offer is, in the window the card was drawn for. Its
+        // button and Close's from their labels and their padding, and the gap
+        // the row puts either side of the offer.
+        let (tick, close, offer) = foot(1024.0, true);
+        let offer = offer.expect("counted a moment ago");
+        let from = tick.x + tick.width + theme::S3;
+        let to = close.x - theme::S5 - theme::S3;
+        let (left, right) = (offer.x - theme::S4, offer.x + offer.width + theme::S4);
+        assert!(
+            left >= from - 0.01 && right <= to + 0.01,
+            "the offer runs from {left} to {right}, outside {from} to {to}"
+        );
+        assert!(
+            close_to((left + right) / 2.0, (from + to) / 2.0),
+            "the offer is not half way between the tick and Close: {offer:?}"
+        );
     }
 }

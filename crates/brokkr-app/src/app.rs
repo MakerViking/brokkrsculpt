@@ -698,6 +698,35 @@ pub struct Brokkr {
     /// file. Every other setting in this application is loaded once into state
     /// the same way -- see `recent` above and `spacemouse.config`.
     welcome_on_startup: bool,
+    /// How much larger than the system's own scaling the whole interface is
+    /// drawn. See [`crate::interface`].
+    ///
+    /// Held in state for the reason `welcome_on_startup` is, and more so:
+    /// iced asks for it through [`Brokkr::scale_factor`] after every batch of
+    /// messages, which with a frame tick running is every frame.
+    ///
+    /// **Changed in exactly one place, `step_interface_scale`.** Positions
+    /// measured in layout pixels are scattered through this struct -- the
+    /// cursor, a drag's origin, where a menu opened -- and every one of them
+    /// means something else the moment this number changes. One writer is
+    /// what makes it possible to say which of them are dealt with.
+    interface_scale: crate::interface::Scale,
+    /// Whether the scale on screen is one the last write failed to put in
+    /// `interface.conf`.
+    ///
+    /// A failed write is reported in the status line of the step that failed,
+    /// and a status line lasts until the next message that writes one. The
+    /// next press of the same chord is such a message, and a held chord
+    /// repeats: somebody who held ctrl `+` to the top of the table with the
+    /// file unwritable was shown "could not save it" at every step and then,
+    /// one key repeat later, a grey "that is the largest" with no sign that
+    /// the next launch would open at the old size. So the failure is kept,
+    /// and a press that changes nothing tries the write again and says how
+    /// that went. See `Brokkr::retry_interface_scale_save`.
+    ///
+    /// Never set at a first run. Nothing is written until the scale is
+    /// changed, so there is nothing to have failed.
+    interface_scale_unsaved: bool,
     /// The filament loaded in each of the printer's slots. See
     /// [`crate::palette`] for why this is machine state rather than part of the
     /// document: a sculpt stores a slot NUMBER, and which filament that is
@@ -1636,9 +1665,12 @@ fn key_event(
         return None;
     }
     match event {
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-            Some(Message::KeyPressed { key, modifiers })
-        }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            modifiers,
+            ..
+        }) => Some(Message::KeyPressed { key, modified_key, modifiers }),
         // An ignored LEFT press is a blur, and nothing else in the application
         // can see one. Left only, because that is the button `text_input`
         // blurs on.
@@ -1676,46 +1708,6 @@ fn key_event(
 /// row move.
 pub(crate) const RENAME_FIELD: &str = "brokkr-body-rename";
 
-/// Whether a message leaves a rename in flight alone, or ends it.
-///
-/// **The list is inverted on purpose, and that is the whole reason this is a
-/// function rather than a call at each site that ends a rename.** Committing
-/// keeps what the user typed and closing without committing throws it away, so
-/// the safe default for a message nobody thought about is to commit. Written
-/// the other way round -- a list of messages that DO commit -- a message added
-/// next year would default to leaving a field open over a document that has
-/// moved on underneath it, and nothing would fail.
-///
-/// The five that keep it open:
-///
-/// * the field's own keystrokes, which are the rename;
-/// * every key press, because Escape is captured by the focused field itself
-///   (`text_input.rs:1235-1244`) and only reaches the application once the
-///   field has already been blurred -- at which point it must still REVERT,
-///   and a commit here would have eaten it first. Keeping every key press
-///   rather than picking Escape out of them keeps the "no key is decoded
-///   outside `viewport::shortcut`" rule intact;
-/// * `MenuClosed`, which is what Escape becomes and which reverts;
-/// * the frame tick and a pointer merely moving. A pointer PRESS is the user
-///   leaving, and does commit;
-/// * the two gesture-END messages, and this one is not symmetry -- it is a
-///   real bug's fix. A press is captured by the focused field, but a RELEASE
-///   is not: iced 0.14 captures `KeyReleased` for the literal `v` and nothing
-///   else (`text_input.rs:1249-1261`), so releasing the `s`, `u` or `h` of a
-///   body called "Head" or "Skull" arrives here Ignored, decoded by
-///   [`key_event`] into [`Message::SizingEnded`] or
-///   [`Message::MaskPeekEnded`], and the default committed the half-typed
-///   name and closed the field. Both messages clear one field of session
-///   state and by construction touch no document, so keeping the rename open
-///   across them is unconditionally right rather than a lesser evil.
-///
-/// Note which press that is: `Message::Pointer(Pressed)` is raised only for a
-/// press INSIDE the viewport (`viewport::route_pointer` bounds-checks it), so
-/// it is not the whole of "the user clicked away". A press that landed on
-/// nothing -- the empty scrollable under the last body row, the panel
-/// background -- arrives as [`Message::PressedNothing`], which is on no list
-/// here and therefore commits. That message exists for exactly this, because
-/// the field has already blurred itself by then.
 /// Whether a message belongs to a gizmo session, or ends it.
 ///
 /// The allowlist is deliberately short and deliberately errs toward COMMITTING:
@@ -1728,6 +1720,13 @@ pub(crate) const RENAME_FIELD: &str = "brokkr-body-rename";
 /// its own merits. Escape's `MenuClosed` is on it because Escape is how a
 /// session is ABANDONED, and committing on the way past would be the opposite
 /// of what was pressed.
+///
+/// The two layout messages are on it because neither is the user acting on
+/// anything. `TimelineResized` is raised by the window as it lays itself out,
+/// so before it was listed here **resizing the window with the gizmo up ended
+/// the session**: the placement so far was committed as its own undo step and
+/// the gizmo armed again from scratch, for a drag of the window's edge. A
+/// change of interface scale relays the window out and so sends one too.
 fn keeps_the_gizmo_armed(message: &Message) -> bool {
     match message {
         // The gesture itself, and the camera moves that happen around it.
@@ -1738,6 +1737,9 @@ fn keeps_the_gizmo_armed(message: &Message) -> bool {
         // Framing the active body is how a user gets back to what they are
         // placing; it changes no document state at all.
         Message::CameraFramedOnActive => true,
+        // Layout, which touches no document: the window reporting a size, and
+        // the interface being drawn larger or smaller.
+        Message::TimelineResized(_) | Message::InterfaceScaleStepped(_) => true,
         _ => false,
     }
 }
@@ -1776,15 +1778,82 @@ fn dismisses_the_welcome(message: &Message) -> bool {
     )
 }
 
+/// Whether a message leaves a rename in flight alone, or ends it.
+///
+/// **The list is inverted on purpose, and that is the whole reason this is a
+/// function rather than a call at each site that ends a rename.** Committing
+/// keeps what the user typed and closing without committing throws it away, so
+/// the safe default for a message nobody thought about is to commit. Written
+/// the other way round -- a list of messages that DO commit -- a message added
+/// next year would default to leaving a field open over a document that has
+/// moved on underneath it, and nothing would fail.
+///
+/// The six that keep it open:
+///
+/// * the field's own keystrokes, which are the rename;
+/// * every key press, because Escape is captured by the focused field itself
+///   (`text_input.rs:1235-1244`) and only reaches the application once the
+///   field has already been blurred -- at which point it must still REVERT,
+///   and a commit here would have eaten it first. Keeping every key press
+///   rather than picking Escape out of them keeps the "no key is decoded
+///   outside `viewport::shortcut`" rule intact;
+/// * `MenuClosed`, which is what Escape becomes and which reverts;
+/// * the frame tick and a pointer merely moving. A pointer PRESS is the user
+///   leaving, and does commit;
+/// * the two gesture-END messages, and this one is not symmetry -- it is a
+///   real bug's fix. A press is captured by the focused field, but a RELEASE
+///   is not: iced 0.14 captures `KeyReleased` for the literal `v` and nothing
+///   else (`text_input.rs:1249-1261`), so releasing the `s`, `u` or `h` of a
+///   body called "Head" or "Skull" arrives here Ignored, decoded by
+///   [`key_event`] into [`Message::SizingEnded`] or
+///   [`Message::MaskPeekEnded`], and the default committed the half-typed
+///   name and closed the field. Both messages clear one field of session
+///   state and by construction touch no document, so keeping the rename open
+///   across them is unconditionally right rather than a lesser evil;
+/// * the two LAYOUT messages, `TimelineResized` and `InterfaceScaleStepped`.
+///   Neither is the user doing anything to the document. The first is the
+///   window reporting how wide it has laid the timeline out, which it does
+///   by itself whenever the window is resized or the interface rescaled; the
+///   second changes how large everything is drawn. Off this list, dragging
+///   the window's edge committed a half-typed name, and so would making the
+///   text large enough to read while typing one.
+///
+/// Note which press that is: `Message::Pointer(Pressed)` is raised only for a
+/// press INSIDE the viewport (`viewport::route_pointer` bounds-checks it), so
+/// it is not the whole of "the user clicked away". A press that landed on
+/// nothing -- the empty scrollable under the last body row, the panel
+/// background -- arrives as [`Message::PressedNothing`], which is on no list
+/// here and therefore commits. That message exists for exactly this, because
+/// the field has already blurred itself by then.
 fn keeps_the_rename_open(message: &Message) -> bool {
     match message {
         Message::BodyRenameEdited(_) => true,
         Message::KeyPressed { .. } | Message::MenuClosed => true,
         Message::SizingEnded | Message::MaskPeekEnded => true,
         Message::Frame => true,
+        // Layout, which touches no document. See the list above.
+        Message::TimelineResized(_) | Message::InterfaceScaleStepped(_) => true,
         Message::Pointer(event) => !matches!(event, PointerEvent::Pressed { .. }),
         _ => false,
     }
+}
+
+/// Whether a message a key decoded to may act while a modal card is up.
+///
+/// **One message, and the list is meant to stay that short.** The keyboard
+/// guard in `Brokkr::on_key` exists because everything a shortcut reaches
+/// edits the document or the tool behind a card that is asking about it. The
+/// interface scale does neither, and it is the one shortcut that has to work
+/// THERE: the first thing a first run shows is the welcome card, and somebody
+/// who cannot read it cannot be asked to dismiss it before making it legible.
+/// The same goes for the bug report, which Escape deliberately does not close.
+///
+/// Asked of the decoded message and not of the key, so the guard goes on
+/// deciding by what a press would DO. A new chord for the same message passes
+/// without anyone remembering to add it here, and a new meaning for an old key
+/// does not.
+fn passes_a_modal(message: &Message) -> bool {
+    matches!(message, Message::InterfaceScaleStepped(_))
 }
 
 impl Brokkr {
@@ -1796,7 +1865,10 @@ impl Brokkr {
     /// guard in `update` instead, which meant re-entering the one function
     /// every message passes through -- so every other guard in it had to be
     /// safe against running twice, to serve one request at startup.
-    pub fn new() -> (Self, Task<Message>) {
+    ///
+    /// The interface scale is handed in and not read here, because `main` has
+    /// already read it to size the window and the two must be one value.
+    pub fn new(interface_scale: crate::interface::Scale) -> (Self, Task<Message>) {
         let mut app = Self::with_devices(Tablet::start(), SpaceMouse::start());
         // **Read here and not in `with_devices`, which is what the tests
         // build through.** The welcome screen is modal, so an application
@@ -1819,6 +1891,13 @@ impl Brokkr {
         // the developer's own `filaments.conf` would assert against whatever
         // happens to be loaded in their printer.
         app.palette = crate::palette::Palette::load();
+        // And the interface scale, set here for that reason a fourth time: a
+        // suite whose builder read the developer's own `interface.conf` would
+        // build every window of every test at whatever size they find
+        // comfortable. Unlike the three above it is not read here either.
+        // `main` read it to size the window before this state existed, and
+        // this is that same value.
+        app.interface_scale = interface_scale;
         // The screen is up, so its articles are wanted. The only other place
         // that raises it, `Message::WelcomeOpened`, asks for them too.
         let mut boot =
@@ -2056,6 +2135,8 @@ impl Brokkr {
             gizmo_baked: None,
             welcome: false,
             welcome_on_startup: true,
+            interface_scale: crate::interface::Scale::DEFAULT,
+            interface_scale_unsaved: false,
             palette: crate::palette::Palette::default(),
             feed: crate::articles::Feed::default(),
             account: None,
@@ -2206,6 +2287,21 @@ impl Brokkr {
     pub fn title(&self) -> String {
         let star = if self.unsaved { "*" } else { "" };
         format!("{}{star} — BrokkrSculpt", self.document_name())
+    }
+
+    /// The interface scale, as the factor iced multiplies the system's by.
+    ///
+    /// iced reads this after every batch of messages and lays the window out
+    /// again when it differs from the last answer
+    /// (`iced_winit-0.14.0/src/window/state.rs:207-216`), so changing
+    /// `interface_scale` in `update` is the whole of applying it: there is no
+    /// task to run and nothing to tell the window.
+    ///
+    /// Always finite and at least one. [`crate::interface::Scale`] cannot hold
+    /// anything else, and that guarantee is made there, where the file is
+    /// read, so that this stays a field access.
+    pub fn scale_factor(&self) -> f32 {
+        self.interface_scale.factor()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -6446,6 +6542,19 @@ impl Brokkr {
             let _ = writeln!(out, "os: {}", crate::report::os_build());
         }
         let _ = writeln!(out, "wgpu: {}", self.shared.adapter_summary());
+        // **How the display is set up**, which the report that asked for
+        // larger text could not be read without: was the system already
+        // scaling, by how much, and how large a window did the interface have
+        // to fit in. Measured by the render callback and not asked of the
+        // window, so it is what the last frame was really drawn at.
+        let _ = writeln!(
+            out,
+            "{}",
+            crate::interface::describe(
+                self.interface_scale,
+                self.shared.surface().map(|surface| (surface.window, surface.factor)),
+            )
+        );
         let _ = writeln!(
             out,
             "model: voxel {:.3} mm, {} dense + {} uniform bricks, {:.1} MB",
@@ -8794,6 +8903,7 @@ impl Brokkr {
     fn on_key(
         &mut self,
         key: iced::keyboard::Key,
+        modified_key: iced::keyboard::Key,
         modifiers: iced::keyboard::Modifiers,
     ) -> Task<Message> {
         match key {
@@ -8814,26 +8924,269 @@ impl Brokkr {
                 }
                 self.update(Message::MenuClosed)
             }
-            iced::keyboard::Key::Character(character) => {
+            // Every other key, and that includes the named ones. A named key
+            // spells nothing by itself, but the number pad's `0` arrives as
+            // one: unshifted it is `Insert` on Linux
+            // (`winit-0.30.13/src/platform_impl/linux/common/xkb/keymap.rs:535`,
+            // reached through the level-0 lookup at `xkb/mod.rs:291-295`) and
+            // on Windows, where the unmodified key is asked for as though
+            // NumLock were off (`platform_impl/windows/keyboard.rs:551-554`).
+            // Only its second spelling says `0`, so an arm that dropped named
+            // keys before looking at it would make `ctrl 0` on the number pad
+            // dead.
+            key => {
+                // What one spelling of the press means. `shortcut` is a pure
+                // decode, so asking it costs nothing and changes nothing --
+                // which is what lets it run BEFORE the guard below, and the
+                // guard needs its answer.
+                let spelt = |key: &iced::keyboard::Key| match key {
+                    iced::keyboard::Key::Character(character) => crate::viewport::shortcut(
+                        character.as_str(),
+                        modifiers.command(),
+                        modifiers.shift(),
+                        modifiers.alt(),
+                    ),
+                    _ => None,
+                };
+                // The unshifted spelling first, which is the only one there
+                // used to be, so every press that meant something still means
+                // the same thing. The second spelling is tried only when the
+                // first spelt nothing AND command is held: a chord whose
+                // character needs shift on this layout -- `+` on a Swiss
+                // keyboard is shift and `1`, `0` on a French one is shift and
+                // `à` -- can then still be spelt.
+                //
+                // **Never for a bare key.** On that French keyboard shift and
+                // `&` types `1`, and it must not select the first brush: the
+                // bare-key table is written against unshifted keys, and a
+                // second route into it would give every shifted character a
+                // meaning nobody chose.
+                //
+                // **And for the scale chords only.** The whole shortcut table
+                // is asked, because that is where the chords are written
+                // down, but an answer that is any other message is dropped.
+                // Kept, it gave every command chord a second set of keys. On
+                // a German or Norwegian layout with NumLock on, the number
+                // pad's decimal key arrives as `Delete` with `,` beside it
+                // (`winit-0.30.13/src/platform_impl/linux/common/xkb/keymap.rs:536`,
+                // and `:540` for why the separator is left to its character),
+                // so ctrl and that key hid the active body -- a press that did
+                // nothing before there was a second spelling. On a Russian
+                // layout `,` is shift and `.`, and did the same.
+                let mut decoded = spelt(&key);
+                if decoded.is_none() && modifiers.command() {
+                    decoded = spelt(&modified_key)
+                        .filter(|message| matches!(message, Message::InterfaceScaleStepped(_)));
+                }
+                let Some(message) = decoded else {
+                    return Task::none();
+                };
                 // THE keyboard modal guard. Everything a shortcut can reach --
                 // undo, the mirror planes, the brush numbers -- edits the
                 // document or the tool behind a card that is asking about it.
-                if self.modal_open() {
+                // Everything but one: see `passes_a_modal`.
+                if self.modal_open() && !passes_a_modal(&message) {
                     return Task::none();
                 }
-                let Some(message) = crate::viewport::shortcut(
-                    character.as_str(),
-                    modifiers.command(),
-                    modifiers.shift(),
-                    modifiers.alt(),
-                ) else {
-                    return Task::none();
-                };
                 // One level of recursion and never more: `shortcut` returns
                 // ordinary messages and cannot return another `KeyPressed`.
                 self.update(message)
             }
-            iced::keyboard::Key::Named(_) | iced::keyboard::Key::Unidentified => Task::none(),
+        }
+    }
+
+    /// Change the interface scale by one step, or say why not.
+    ///
+    /// **The only place `interface_scale` is written after startup**, and the
+    /// reason there is only one: a change of scale changes what a layout pixel
+    /// IS, and this struct is full of positions measured in them.
+    ///
+    /// # Refused while a gesture is held
+    ///
+    /// A viewport drag keeps the pixel it started from (`Drag::origin`, and
+    /// the whole of `cut_path` for a cut), a held `s` or `u` keeps
+    /// `Sizing::from_pixel`, and each measures every later pointer event
+    /// against it. Rescale the layout between the two and a gizmo drag bakes a
+    /// transform nobody made, a cut removes a region nobody drew and the brush
+    /// jumps to a size nobody chose. There is no conversion to apply instead:
+    /// these positions are local to the viewport, and carrying one across
+    /// needs the viewport's own origin in the window, which is not known
+    /// here. So the step is refused and the status line says what to let go
+    /// of.
+    ///
+    /// A held timeline key is refused with them. It holds an index and a
+    /// fraction, not pixels, so it would survive; it is on the list because
+    /// "not while something is held" is a rule somebody can predict, and "not
+    /// while some things are held" is not.
+    ///
+    /// # But never under a modal card
+    ///
+    /// `on_pointer` returns early while a card is up, so a release that
+    /// arrives then never ends the gesture it belongs to, and a `drag` or a
+    /// `sizing` recorded as live under a card cannot be trusted to be.
+    /// Refusing on it would lock the scale for as long as the card is up, and
+    /// the cards are exactly where the scale chords have to work -- the
+    /// welcome screen a first run opens on, and the bug report that Escape
+    /// does not close.
+    ///
+    /// Accepted, then, but not left as it was. Stale or not, the gesture can
+    /// outlive the card, because a card can go up and come down again with
+    /// nothing looking at `drag`. An import that finishes asks which way is
+    /// up over whatever was being held. A button on a card is pressed after a
+    /// release that `on_pointer` never saw. And Escape cancels the
+    /// unsaved-work prompt and leaves what is under it alone: a lasso that
+    /// prompt was raised over went on after it had gone, with half its points
+    /// in the old scale's pixels and half in the new, and the release cut a
+    /// region nobody drew. A gizmo handle held the same way moved its body by
+    /// the difference between the two scales. So an accepted change ends such
+    /// a gesture the way Escape does. See the list below.
+    ///
+    /// # What an accepted change forgets
+    ///
+    /// Everything remembered in the old scale's pixels and nothing else:
+    ///
+    /// * `cursor`, which is cleared and not rescaled for the reason given
+    ///   above. Every reader of it already copes with `None`, and the next
+    ///   pointer event supplies a true one;
+    /// * `hover` and `hover_body`, which were picked through that cursor, and
+    ///   the ring drawn from them;
+    /// * `menu` and `cube_menu`, which are anchored at a pixel. Left up, each
+    ///   would jump away from the press that opened it;
+    /// * `cube_hover`, which lights the part of the cube that was under the
+    ///   old cursor, and the gizmo's `hovered`, which lights a handle for the
+    ///   same reason. Each is redrawn without it: nothing sends a pointer
+    ///   event when only the layout moved, so a highlight left on would stay
+    ///   on beside the pointer until the mouse was next touched;
+    /// * `sizing`, which can only still be set here under a card. Clearing it
+    ///   is all that `SizingEnded` does;
+    /// * a `drag` that measures against pixels it stored, which again can only
+    ///   be set here under a card. There are two: a gizmo handle, measured
+    ///   from `Drag::origin`, and a cut, which is `cut_path` whole. Each is
+    ///   thrown away as Escape throws it away, a live placement put back to
+    ///   what it was at the press. The other kinds are left alone because
+    ///   they hold nothing to go stale: a stroke keeps its place in world
+    ///   units, and an orbit or a pan moves by the difference from `cursor`,
+    ///   which is forgotten above;
+    /// * the surface the last frame published, whose factor was measured with
+    ///   the old scale. See [`SharedFrame::forget_surface`]. Forgetting it also
+    ///   makes the next frame report the viewport's size as a change, which is
+    ///   what rebuilds the gizmo at the new one without waiting for the
+    ///   pointer to move.
+    ///
+    /// **`top_menu` is deliberately kept.** It is which menu is open and not
+    /// where, so there is nothing in it to go stale -- and the Help menu holds
+    /// the buttons that send this message. Closing it on every press would
+    /// make each step a reopen.
+    fn step_interface_scale(&mut self, step: crate::interface::ScaleStep) {
+        let held =
+            self.drag.is_some() || self.sizing.is_some() || self.timeline.dragged_key().is_some();
+        if held && !self.modal_open() {
+            self.status = crate::interface::REFUSED.to_string();
+            return;
+        }
+        let Some(next) = self.interface_scale.stepped(step) else {
+            // The end of the table, which a held chord reaches and then goes
+            // on arriving at. Said as an answer -- unless the scale on screen
+            // is one that could not be saved, and then that is still the
+            // thing to say, on this repeat and every one after it.
+            self.status = match self.retry_interface_scale_save() {
+                Ok(()) => crate::interface::said_at_the_end(self.interface_scale),
+                failed => crate::interface::said(self.interface_scale, &failed),
+            };
+            return;
+        };
+        if next == self.interface_scale {
+            // A reset at the default. Nothing changed, so nothing is
+            // forgotten, and nothing is written unless the last write failed.
+            // But it is answered: a chord that does nothing visible reads as
+            // a chord that is not bound.
+            let retried = self.retry_interface_scale_save();
+            self.status = crate::interface::said(next, &retried);
+            return;
+        }
+        self.interface_scale = next;
+        self.cursor = None;
+        self.hover = None;
+        self.hover_body = None;
+        self.menu = None;
+        self.cube_menu = None;
+        if self.cube_hover.take().is_some() {
+            self.refresh_cube();
+        }
+        self.sizing = None;
+        if self
+            .drag
+            .is_some_and(|drag| matches!(drag.kind, DragKind::Transforming(_) | DragKind::Cutting))
+        {
+            if let Some(live) = &mut self.gizmo
+                && live.grabbed.is_some()
+            {
+                live.placement = live.pinned;
+                live.grabbed = None;
+            }
+            self.cut_path.clear();
+            self.drag = None;
+        }
+        if let Some(live) = &mut self.gizmo {
+            live.hovered = None;
+            self.refresh_gizmo();
+        }
+        self.shared.forget_surface();
+        self.refresh_overlay();
+        let saved = crate::interface::save(next);
+        self.interface_scale_unsaved = saved.is_err();
+        self.status = crate::interface::said(next, &saved);
+    }
+
+    /// Try again to write a scale the last write failed to save, and say how
+    /// it went. `Ok` without touching the file when there is nothing owed.
+    ///
+    /// For the presses that change nothing: a step asked for at the end of
+    /// the table, and a reset at the default. Each writes a status line of
+    /// its own, and a held chord delivers them one key repeat after the step
+    /// that failed, so without this the failure was on screen for the length
+    /// of that one repeat. See `interface_scale_unsaved`.
+    ///
+    /// **Only ever after a failure in this session.** A first run changes
+    /// nothing and so writes nothing, and that must stay true of somebody
+    /// who presses ctrl `-` at 100% to see what it does.
+    fn retry_interface_scale_save(&mut self) -> Result<(), String> {
+        if !self.interface_scale_unsaved {
+            return Ok(());
+        }
+        let saved = crate::interface::save(self.interface_scale);
+        self.interface_scale_unsaved = saved.is_err();
+        saved
+    }
+
+    /// Adopt a new size for the 3D view, and rebuild what was built from the
+    /// old one.
+    ///
+    /// **The gizmo is built from `viewport_size` and then stays on screen**,
+    /// which nothing else drawn here does. Every one of its dimensions is a
+    /// number of pixels converted to world units through the view's height,
+    /// so a gizmo built for the old size is drawn too large or too small --
+    /// while a pick against it uses the size the press itself carried, and so
+    /// lands beside the handle on screen. It used to heal only when a hover
+    /// change or a camera move happened to rebuild it.
+    ///
+    /// Both sources of a size come through here, and both are needed. The
+    /// frame tick brings the size the last frame was laid out at, which is the
+    /// only source when the pointer is still: a window resized or an interface
+    /// rescaled from the keyboard sends no pointer event. A pointer event
+    /// brings its own, and may be the first to carry a new size -- and if it
+    /// merely stored it, the frame tick would find nothing changed and the
+    /// rebuild would never happen.
+    ///
+    /// A size that is the one already held does nothing, which is nearly
+    /// every call: a pointer event carries the size whether it changed or not.
+    fn viewport_resized_to(&mut self, size: Vec2) {
+        if size == self.viewport_size {
+            return;
+        }
+        self.viewport_size = size;
+        if self.gizmo.is_some() {
+            self.refresh_gizmo();
         }
     }
 
@@ -8869,7 +9222,7 @@ impl Brokkr {
                 self.refresh_overlay();
             }
             PointerEvent::Pressed { button, position, size } => {
-                self.viewport_size = Vec2::new(size.x, size.y);
+                self.viewport_resized_to(Vec2::new(size.x, size.y));
                 let position = Vec2::new(position.x, position.y);
                 self.cursor = Some(position);
 
@@ -9122,7 +9475,7 @@ impl Brokkr {
                 self.refresh_overlay();
             }
             PointerEvent::Moved { position, size } => {
-                self.viewport_size = Vec2::new(size.x, size.y);
+                self.viewport_resized_to(Vec2::new(size.x, size.y));
                 let position = Vec2::new(position.x, position.y);
                 let delta = self.cursor.map(|previous| position - previous).unwrap_or(Vec2::ZERO);
                 self.cursor = Some(position);
@@ -9236,7 +9589,7 @@ impl Brokkr {
                 self.refresh_overlay();
             }
             PointerEvent::Scrolled { amount, position, size } => {
-                self.viewport_size = Vec2::new(size.x, size.y);
+                self.viewport_resized_to(Vec2::new(size.x, size.y));
                 let position = Vec2::new(position.x, position.y);
                 // The anchor rule lives in `navigation_anchor`, and it is the
                 // whole of the fix for "I cannot zoom in to work on a detail"
@@ -9351,6 +9704,19 @@ impl Brokkr {
                     self.record_session_facts();
                 }
                 self.record_status_change();
+                // The 3D view's size as the last frame was laid out, when that
+                // has changed. This is the route by which a resize with a
+                // still pointer reaches the gizmo: see `viewport_resized_to`.
+                // A size under one pixel either way is a window squeezed to
+                // nothing on its way somewhere else, and is skipped: the size
+                // the gizmo was last built for stands until there is a view
+                // to build it for again.
+                if let Some(size) = self.shared.take_viewport_change()
+                    && size.x >= 1.0
+                    && size.y >= 1.0
+                {
+                    self.viewport_resized_to(size);
+                }
                 if self.advance_flight(elapsed_ms) {
                     self.publish_camera();
                 }
@@ -9587,6 +9953,7 @@ impl Brokkr {
                 self.welcome_on_startup = show;
                 crate::welcome::set_on_startup(show);
             }
+            Message::InterfaceScaleStepped(step) => self.step_interface_scale(step),
             Message::SignInRequested => {
                 // Guarded rather than merely disabled in the view: a second
                 // press would bind a second listener and open a second tab,
@@ -9810,7 +10177,9 @@ impl Brokkr {
                     Err(why) => format!("could not send the report: {why}"),
                 };
             }
-            Message::KeyPressed { key, modifiers } => return self.on_key(key, modifiers),
+            Message::KeyPressed { key, modified_key, modifiers } => {
+                return self.on_key(key, modified_key, modifiers);
+            }
             // **Deliberately empty, and it must stay empty.** The work this
             // message does happens before `dispatch` is called at all: it is
             // not on `keeps_the_rename_open`'s list, so `Brokkr::update`
@@ -10432,8 +10801,11 @@ impl Default for Brokkr {
     /// The application without its boot task, which is what a `Default` can
     /// promise. `Brokkr::new` is what `main` uses, and it returns the work to
     /// be done before the first frame as well.
+    ///
+    /// It reads the interface scale for itself, having no `main` to be handed
+    /// one by.
     fn default() -> Self {
-        Self::new().0
+        Self::new(crate::interface::load()).0
     }
 }
 
@@ -11422,21 +11794,37 @@ mod tests {
     }
 
     /// The other half: an event nobody claimed becomes a `KeyPressed` carrying
-    /// exactly the key and modifiers that arrived. `on_key` decodes from those
-    /// two fields alone, so anything lost here is a shortcut that cannot fire
-    /// -- dropping the modifiers would turn every `ctrl+z` into a bare `z`.
+    /// exactly the key, its shifted spelling and the modifiers that arrived.
+    /// `on_key` decodes from those three fields alone, so anything lost here
+    /// is a shortcut that cannot fire -- dropping the modifiers would turn
+    /// every `ctrl+z` into a bare `z`.
+    ///
+    /// The two spellings are made to DIFFER, as they do on a real shifted
+    /// press, because the mistake worth catching is the cheap one: forwarding
+    /// `key` twice compiles, passes every test that presses an unshifted key,
+    /// and leaves `ctrl +` dead on every layout where `+` needs shift.
     #[test]
     fn an_ignored_key_press_is_forwarded_with_its_key_and_modifiers_intact() {
         let mut modifiers = command();
         modifiers.insert(iced::keyboard::Modifiers::SHIFT);
-        let pressed = key_window_event("z", modifiers);
+        let mut pressed = key_window_event("z", modifiers);
+        if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { modified_key, .. }) =
+            &mut pressed
+        {
+            *modified_key = iced::keyboard::Key::Character("Z".into());
+        }
 
         let message = key_event(pressed, iced::event::Status::Ignored, iced::window::Id::unique());
 
-        let Some(Message::KeyPressed { key, modifiers: forwarded }) = message else {
+        let Some(Message::KeyPressed { key, modified_key, modifiers: forwarded }) = message else {
             panic!("an ignored key press produced {message:?} rather than a KeyPressed");
         };
         assert_eq!(key, iced::keyboard::Key::Character("z".into()));
+        assert_eq!(
+            modified_key,
+            iced::keyboard::Key::Character("Z".into()),
+            "the shifted spelling was not forwarded as it arrived"
+        );
         assert!(forwarded.command(), "the command modifier was dropped");
         assert!(forwarded.shift(), "the shift modifier was dropped");
     }
@@ -11545,6 +11933,7 @@ mod tests {
             app,
             Message::KeyPressed {
                 key: iced::keyboard::Key::Character(character.into()),
+                modified_key: iced::keyboard::Key::Character(character.into()),
                 modifiers,
             },
         );
@@ -11890,6 +12279,7 @@ mod tests {
             &mut app,
             Message::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 modifiers: bare(),
             },
         );
@@ -11924,6 +12314,11 @@ mod tests {
     /// Every other shortcut, on every modal. The brush and the mirror planes
     /// are not the document, but changing them behind a card the user is
     /// reading is the same surprise, and `1`-`6` did exactly that.
+    ///
+    /// One shortcut is exempt, and only one: the interface scale, which
+    /// touches neither the document nor the tool and has to work over a card
+    /// somebody cannot read. It is pinned, with this guard as its control, by
+    /// `the_scale_keys_pass_every_modal_card_and_nothing_else_does`.
     #[test]
     fn no_shortcut_fires_while_any_modal_card_is_up() {
         fn check(what: &str, raise: impl FnOnce(&mut Brokkr)) {
@@ -11981,6 +12376,7 @@ mod tests {
             &mut app,
             Message::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 modifiers: bare(),
             },
         );
@@ -12104,6 +12500,799 @@ mod tests {
 
         assert_eq!(app.confirm, Some(PendingAction::NewSculpt));
         assert!(app.history.can_undo(), "the sculpt was discarded");
+    }
+
+    // --- the interface scale ---------------------------------------------------
+
+    /// Press a key whose two spellings differ, which is what a shifted key and
+    /// a number-pad key both are. The `key` helper above cannot say that: it
+    /// spells both the same.
+    fn key_spelt(
+        app: &mut Brokkr,
+        key: iced::keyboard::Key,
+        modified_key: &str,
+        modifiers: iced::keyboard::Modifiers,
+    ) {
+        let modified_key = iced::keyboard::Key::Character(modified_key.into());
+        update(app, Message::KeyPressed { key, modified_key, modifiers });
+    }
+
+    /// The whole walk, through the real key path: up the table on both
+    /// spellings of "larger", off the top, down, and home. Every sentence the
+    /// status line can end on is here whole, because they are what somebody
+    /// holding the chord actually reads.
+    ///
+    /// The factors are written out and not read back from the table. They are
+    /// what iced is handed, and "whatever the table says" would pass on a
+    /// table with a zero in it.
+    #[test]
+    fn the_interface_scale_steps_from_the_keyboard_and_says_so() {
+        let mut app = app();
+        assert_eq!(app.scale_factor(), 1.0);
+
+        // Already at the bottom. Said, and not silently ignored.
+        key(&mut app, "-", command());
+        assert_eq!(app.scale_factor(), 1.0, "smaller went below the default");
+        assert_eq!(app.status, "interface scale 100% — that is the smallest");
+
+        // A reset with nothing to reset still answers.
+        key(&mut app, "0", command());
+        assert_eq!(app.scale_factor(), 1.0);
+        assert_eq!(app.status, "interface scale 100%");
+
+        for (character, factor, said) in [
+            ("+", 1.25, "interface scale 125%"),
+            ("=", 1.5, "interface scale 150%"),
+            ("+", 1.75, "interface scale 175%"),
+            ("=", 2.0, "interface scale 200%"),
+        ] {
+            key(&mut app, character, command());
+            assert_eq!(app.scale_factor(), factor, "ctrl {character} did not arrive at {said}");
+            assert_eq!(app.status, said);
+        }
+
+        // A held chord keeps arriving once the table has run out.
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 2.0, "larger went past the top of the table");
+        assert_eq!(app.status, "interface scale 200% — that is the largest");
+
+        key(&mut app, "-", command());
+        assert_eq!(app.scale_factor(), 1.75);
+        assert_eq!(app.status, "interface scale 175%");
+
+        // Bare, the same keys are nobody's: the hand that sculpts rests on the
+        // keyboard.
+        for character in ["+", "=", "-", "0"] {
+            key(&mut app, character, bare());
+            assert_eq!(app.scale_factor(), 1.75, "a bare {character} changed the scale");
+        }
+
+        key(&mut app, "0", command());
+        assert_eq!(app.scale_factor(), 1.0, "reset did not come home from 175%");
+        assert_eq!(app.status, "interface scale 100%");
+    }
+
+    /// The presses that only the second spelling can read.
+    ///
+    /// * Swiss: `+` is shift and `1`, so `ctrl +` arrives as `1` with `+`
+    ///   beside it.
+    /// * The number pad: its `0` arrives as `Insert`, a named key, with `0`
+    ///   beside it.
+    ///
+    /// And the three that pin what the second spelling must NOT do. German `=`
+    /// is shift and `0`, so that press arrives as `0` with `=` beside it and
+    /// has to stay a reset: the unshifted spelling wins. A bare press is
+    /// never read twice, or shift and `&` on a French keyboard, which types
+    /// `1`, would select the first brush. And a second spelling that is some
+    /// other chord's character is not that chord: the number pad's decimal
+    /// key arrives as `Delete` with `,` beside it on a German layout, and
+    /// ctrl with it hid the active body.
+    #[test]
+    fn a_chord_spelt_only_with_shift_or_on_the_number_pad_still_steps_the_scale() {
+        let delete = || iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete);
+        let character = |text: &str| iced::keyboard::Key::Character(text.into());
+        let insert = || iced::keyboard::Key::Named(iced::keyboard::key::Named::Insert);
+        let mut shifted_command = command();
+        shifted_command.insert(iced::keyboard::Modifiers::SHIFT);
+
+        let mut app = app();
+        key_spelt(&mut app, character("1"), "+", shifted_command);
+        assert_eq!(app.scale_factor(), 1.25, "ctrl shift 1, a Swiss ctrl +, did nothing");
+
+        // Without command the number pad's zero is not a chord at all.
+        key_spelt(&mut app, insert(), "0", bare());
+        assert_eq!(app.scale_factor(), 1.25, "a bare number-pad 0 reset the scale");
+        key_spelt(&mut app, insert(), "0", command());
+        assert_eq!(app.scale_factor(), 1.0, "ctrl and the number pad's 0 did not reset");
+
+        // From 125%, so the two readings of this press end in different
+        // places: a reset is 100% and "larger" would be 150%.
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.25);
+        key_spelt(&mut app, character("0"), "=", shifted_command);
+        assert_eq!(app.scale_factor(), 1.0, "the shifted spelling outranked the unshifted one");
+
+        // The control for the bare case. Brush 2 first, so that "still brush
+        // 2" is a finding and not the state the application started in.
+        key(&mut app, "2", bare());
+        assert_eq!(app.brush.kind, BrushKind::ALL[1], "the fixture did not select brush 2");
+        key_spelt(&mut app, character("&"), "1", iced::keyboard::Modifiers::SHIFT);
+        assert_eq!(
+            app.brush.kind,
+            BrushKind::ALL[1],
+            "a bare key was read by its shifted spelling and selected brush 1"
+        );
+        key(&mut app, "1", bare());
+        assert_eq!(app.brush.kind, BrushKind::ALL[0], "an honest 1 no longer selects brush 1");
+
+        // The other chords, which the second spelling must not reach. A
+        // second body, because a lone one refuses to be hidden and the
+        // presses below would then prove nothing.
+        update(&mut app, Message::PrimitiveAdded(brokkr_core::PrimitiveKind::Cube));
+        let cube = app.doc.active();
+        let shown = |app: &Brokkr| app.doc.node(cube).expect("the cube is there").visible;
+        let mut command_and_alt = command();
+        command_and_alt.insert(iced::keyboard::Modifiers::ALT);
+
+        key_spelt(&mut app, delete(), ",", command());
+        assert!(shown(&app), "ctrl and the number pad's decimal key hid the active body");
+        // Russian: `,` is shift and `.`.
+        key_spelt(&mut app, character("."), ",", shifted_command);
+        assert!(shown(&app), "ctrl shift full stop hid the active body");
+
+        // The control for both, and for the one after it: the chord itself,
+        // spelt the one way it always was, does hide this body.
+        key(&mut app, ",", command());
+        assert!(!shown(&app), "an honest ctrl comma no longer hides the active body");
+        key_spelt(&mut app, delete(), ",", command_and_alt);
+        assert!(!shown(&app), "ctrl alt and the number pad's decimal key showed every body");
+        key(&mut app, ",", command_and_alt);
+        assert!(shown(&app), "an honest ctrl alt comma no longer shows every body");
+    }
+
+    /// **A scale that could not be saved goes on saying so**, for as long as
+    /// the chord that set it goes on arriving.
+    ///
+    /// A held chord repeats. With `interface.conf` unwritable, each step up
+    /// the table reported its failed write, and then the first repeat past
+    /// the top replaced that with "that is the largest": the last thing on
+    /// screen was a quiet answer, and the next launch opened at the old size.
+    /// The reset did the same one press sooner.
+    ///
+    /// Three controls. A press at the end with nothing owed says the ordinary
+    /// thing although a write would fail, so nothing is being written at a
+    /// first run. And once writing works again, one more press at the end
+    /// writes, stops reporting, and stays stopped.
+    #[test]
+    fn a_scale_that_could_not_be_saved_is_still_reported_when_the_chord_repeats() {
+        let could_not = |percent: u16| {
+            format!(
+                "interface scale {percent}% — could not save it: could not write \
+                 /scratch/interface.conf: read-only"
+            )
+        };
+        let mut app = app();
+        let failing = crate::interface::SavesFail::on_this_thread();
+
+        // Nothing has been changed, so nothing is owed and nothing is tried.
+        key(&mut app, "-", command());
+        assert_eq!(app.status, "interface scale 100% — that is the smallest");
+        key(&mut app, "0", command());
+        assert_eq!(app.status, "interface scale 100%");
+
+        for percent in [125, 150, 175, 200] {
+            key(&mut app, "+", command());
+            assert_eq!(app.status, could_not(percent));
+        }
+        // The chord is still held, and there is nowhere left to step.
+        for _ in 0..3 {
+            key(&mut app, "+", command());
+            assert_eq!(app.scale_factor(), 2.0);
+            assert_eq!(app.status, could_not(200), "a repeat at the top hid the failed save");
+        }
+
+        // The reset fails too, and so does the reset that follows it.
+        key(&mut app, "0", command());
+        assert_eq!(app.status, could_not(100));
+        key(&mut app, "0", command());
+        assert_eq!(app.status, could_not(100), "a second reset hid the failed save");
+        key(&mut app, "-", command());
+        assert_eq!(app.status, could_not(100), "a repeat at the bottom hid the failed save");
+
+        // Writing works again. The next press that changes nothing saves what
+        // is on screen, and from then on there is nothing to report.
+        drop(failing);
+        key(&mut app, "-", command());
+        assert_eq!(app.status, "interface scale 100% — that is the smallest");
+        let failing = crate::interface::SavesFail::on_this_thread();
+        key(&mut app, "-", command());
+        assert_eq!(
+            app.status, "interface scale 100% — that is the smallest",
+            "a scale that had been saved was written again"
+        );
+        drop(failing);
+    }
+
+    /// **The one exemption from the keyboard modal guard, on every card it has
+    /// to work over** -- and the guard still standing for everything else,
+    /// which is the half that would go unnoticed.
+    ///
+    /// The welcome card is the one that matters most: it is the first thing a
+    /// first run shows, and somebody who cannot read it cannot be told to
+    /// close it first. The bug report is the one with no other way out, since
+    /// Escape deliberately leaves it up.
+    #[test]
+    fn the_scale_keys_pass_every_modal_card_and_nothing_else_does() {
+        fn check(what: &str, raise: impl FnOnce(&mut Brokkr)) {
+            let mut app = app_with_unsaved_work();
+            raise(&mut app);
+            assert!(app.modal_open(), "{what} did not count as a modal");
+            let front = app.camera.eye().normalize() * MODEL_RADIUS_MM;
+            let sculpted = app.doc.active_volume().sample_world(front);
+            let undoable = app.history.can_undo();
+
+            key(&mut app, "+", command());
+            assert_eq!(app.scale_factor(), 1.25, "ctrl + did not pass {what}");
+            key(&mut app, "=", command());
+            assert_eq!(app.scale_factor(), 1.5, "ctrl = did not pass {what}");
+            key(&mut app, "-", command());
+            assert_eq!(app.scale_factor(), 1.25, "ctrl - did not pass {what}");
+            key(&mut app, "0", command());
+            assert_eq!(app.scale_factor(), 1.0, "ctrl 0 did not pass {what}");
+            assert!(app.modal_open(), "a scale key dismissed {what}");
+
+            // The controls: the guard is still a guard.
+            key(&mut app, "x", bare());
+            key(&mut app, "z", command());
+            assert!(!app.symmetry.axis(MirrorAxis::X), "x flipped a mirror plane behind {what}");
+            assert_eq!(
+                app.doc.active_volume().sample_world(front),
+                sculpted,
+                "ctrl+Z changed the model behind {what}"
+            );
+            assert_eq!(app.history.can_undo(), undoable, "ctrl+Z moved the history behind {what}");
+        }
+
+        check("the welcome screen", |app| app.welcome = true);
+        check("the unsaved-work prompt", |app| update(app, Message::NewSculpt));
+        check("the bug report", |app| update(app, Message::BugReportOpened));
+        check("the orientation prompt", |app| {
+            app.adopt_import(imported_with(Some(brokkr_core::Facing::Back)));
+        });
+    }
+
+    /// The buttons on the welcome card send the message directly, and the
+    /// card they sit on must survive it: a control that closes its own dialog
+    /// on every press can be pressed once.
+    ///
+    /// The welcome screen is dismissed by a list of what closes it, so this
+    /// holds by the message being absent from that list. Pinned because the
+    /// obvious next edit there is to add "the card's own buttons".
+    #[test]
+    fn stepping_the_scale_from_the_welcome_screen_leaves_it_up() {
+        use crate::interface::ScaleStep;
+        let mut app = app();
+        app.welcome = true;
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert_eq!(app.scale_factor(), 1.25, "the button did nothing");
+        assert!(app.welcome, "making the interface larger closed the welcome screen");
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Smaller));
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Reset));
+        assert!(app.welcome, "stepping back closed the welcome screen");
+
+        // The control: the screen can still be closed by what is meant to.
+        update(&mut app, Message::WelcomeClosed);
+        assert!(!app.welcome);
+    }
+
+    /// **A gesture holds positions in the old scale's pixels, so the scale
+    /// may not change under one.** Three things have to be true of a refusal:
+    /// the scale did not move, the status line says how to get past it, and
+    /// the gesture is still alive -- a refusal that ended the drag would be a
+    /// worse bug than the one it prevents.
+    ///
+    /// Each is then released and the same chord accepted, so the refusals are
+    /// seen to be about the gesture and not about the chord.
+    #[test]
+    fn a_scale_change_is_refused_while_a_drag_or_a_sizing_key_is_held() {
+        const REFUSED: &str =
+            "interface scale unchanged — release the mouse button, or the s or u key, first";
+        let mut app = app();
+
+        // A stroke in flight.
+        press(&mut app, centre_of_viewport());
+        assert!(app.drag.is_some(), "the fixture holds no drag");
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.0, "the scale changed under a held drag");
+        assert_eq!(app.status, REFUSED);
+        assert!(app.drag.is_some(), "the refusal ended the drag it was protecting");
+        release(&mut app);
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.25, "the chord stayed refused after the release");
+
+        // A held sizing key. The pointer has to be seen again first: the
+        // accepted change above forgot where it was.
+        app.on_pointer(PointerEvent::Moved { position: centre_of_viewport(), size: SIZE });
+        update(&mut app, Message::SizingStarted(SizingTarget::Radius));
+        assert!(app.sizing.is_some(), "the fixture holds no sizing key");
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.25, "the scale changed under a held sizing key");
+        assert_eq!(app.status, REFUSED);
+        assert!(app.sizing.is_some(), "the refusal ended the sizing gesture");
+        update(&mut app, Message::SizingEnded);
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.5, "the chord stayed refused after the key came up");
+
+        // A timeline key picked up and not yet put down.
+        let middle = 0.5 * app.timeline.width();
+        update(&mut app, Message::TimelineHover(middle));
+        update(&mut app, Message::TimelinePressed);
+        update(&mut app, Message::TimelineReleased);
+        update(&mut app, Message::TimelineHover(middle));
+        update(&mut app, Message::TimelinePressed);
+        assert!(app.timeline.dragged_key().is_some(), "the fixture holds no timeline key");
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.5, "the scale changed under a held timeline key");
+        assert_eq!(app.status, REFUSED);
+        assert!(app.timeline.dragged_key().is_some(), "the refusal dropped the timeline key");
+        update(&mut app, Message::TimelineReleased);
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.75, "the chord stayed refused after the key was let go");
+    }
+
+    /// **A gesture recorded as live under a modal card is stale, and must not
+    /// lock the scale.**
+    ///
+    /// `on_pointer` returns early while a card is up, so the release that
+    /// would have ended the drag is swallowed and `drag` stays set for as long
+    /// as the card does. The same goes for a sizing key whose release arrived
+    /// while something else had the keyboard. Refusing on either would make
+    /// the scale chords dead over exactly the cards they exist to work over.
+    #[test]
+    fn a_held_gesture_does_not_lock_the_scale_under_a_modal_card() {
+        let mut app = app();
+        press(&mut app, centre_of_viewport());
+        update(&mut app, Message::BugReportOpened);
+        release(&mut app);
+        assert!(app.modal_open(), "the fixture raised no card");
+        assert!(
+            app.drag.is_some(),
+            "the release under the card ended the drag, so this no longer tests a stale one"
+        );
+
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.25, "a stale drag locked the scale under the card");
+        assert_eq!(app.status, "interface scale 125%");
+
+        // And a stale sizing gesture, which an accepted change also clears: it
+        // holds a pixel of the scale that has just gone.
+        let mut app = app_at_the_centre();
+        update(&mut app, Message::SizingStarted(SizingTarget::Radius));
+        assert!(app.sizing.is_some(), "the fixture holds no sizing key");
+        app.welcome = true;
+
+        key(&mut app, "+", command());
+        assert_eq!(app.scale_factor(), 1.25, "a stale sizing key locked the scale under the card");
+        assert!(app.sizing.is_none(), "a sizing gesture survived the scale it was measured in");
+    }
+
+    /// An application with the pointer resting on the model, which is the
+    /// state a scale change has the most to forget in.
+    fn app_at_the_centre() -> Brokkr {
+        let mut app = app();
+        app.on_pointer(PointerEvent::Moved { position: centre_of_viewport(), size: SIZE });
+        assert!(app.hover.is_some(), "the centre of the viewport should hit the sphere");
+        app
+    }
+
+    /// **Everything measured in the old scale's pixels is gone after a change,
+    /// and the Help menu is not.**
+    ///
+    /// Each of these, left alone, is a visible defect: a ring drawn where the
+    /// pointer no longer is, a context menu that jumps away from the press
+    /// that opened it, a cube face lit under nothing. The Help menu is the
+    /// opposite case -- it holds the buttons that send this message, so
+    /// closing it would make every step a reopen.
+    ///
+    /// The control is the reset at the default that opens the test: it is the
+    /// same message through the same handler, changes nothing, and so must
+    /// forget nothing.
+    ///
+    /// **The cube is asked what it draws, and not only what is remembered.**
+    /// Which part is lit is a field, and the lit part on screen is a batch
+    /// built from that field and handed to the renderer. Clearing the one
+    /// without rebuilding the other left the face lit until the camera next
+    /// moved, and an assertion on the field could not tell.
+    #[test]
+    fn a_scale_change_forgets_positions_measured_at_the_old_scale_and_leaves_the_help_menu_open() {
+        use crate::interface::ScaleStep;
+        // Built before `app` names a value. The cube's own two need the
+        // pointer somewhere else, so they get an application of their own.
+        let mut at_the_cube = app();
+        let mut app = app_at_the_centre();
+        // A right click that did not travel opens the tool menu where it
+        // landed.
+        app.on_pointer(PointerEvent::Pressed {
+            button: PointerButton::Right,
+            position: centre_of_viewport(),
+            size: SIZE,
+        });
+        app.on_pointer(PointerEvent::Released { button: PointerButton::Right });
+        update(&mut app, Message::TopMenuToggled(TopMenu::Help));
+
+        // And a frame has been drawn, so there is a surface on record.
+        app.shared.set_surface(crate::viewport::Surface {
+            window: (1536, 1152),
+            factor: 1.5,
+            viewport: Vec2::new(SIZE.x, SIZE.y),
+        });
+
+        let remembered = |app: &Brokkr| {
+            app.cursor.is_some()
+                && app.hover.is_some()
+                && app.hover_body.is_some()
+                && app.menu.is_some()
+                && app.shared.surface().is_some()
+                && !app.shared.overlay_snapshot().lines.is_empty()
+        };
+        assert!(remembered(&app), "the fixture did not set up what the change is to forget");
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Reset));
+        assert!(remembered(&app), "a reset that changed nothing forgot the pointer anyway");
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert_eq!(app.scale_factor(), 1.25);
+        assert!(app.cursor.is_none(), "the cursor kept a position in the old scale's pixels");
+        assert!(app.hover.is_none(), "the hover point survived the cursor it was picked through");
+        assert!(app.hover_body.is_none(), "the hovered body survived the cursor");
+        assert!(app.menu.is_none(), "the tool menu stayed up at a pixel that has moved");
+        assert!(
+            app.shared.overlay_snapshot().lines.is_empty(),
+            "the brush ring is still drawn where the pointer used to be"
+        );
+        assert_eq!(
+            app.shared.surface(),
+            None,
+            "the surface measured with the old scale is still on record for the diagnostics"
+        );
+        assert_eq!(app.top_menu, Some(TopMenu::Help), "the menu holding the buttons was closed");
+
+        let app = &mut at_the_cube;
+        let drawn = |app: &Brokkr| {
+            let cube = app.shared.cube_snapshot();
+            (cube.lines, cube.surfaces)
+        };
+        let unlit = drawn(app);
+        assert!(!unlit.0.is_empty() || !unlit.1.is_empty(), "no cube is drawn to compare");
+        let (origin, size) = crate::navcube::corner_rect(Vec2::new(SIZE.x, SIZE.y));
+        let middle = origin + size * 0.5;
+        let over_the_cube = Vector::new(middle.x, middle.y);
+        app.on_pointer(PointerEvent::Moved { position: over_the_cube, size: SIZE });
+        assert!(
+            drawn(app) != unlit,
+            "the part under the pointer is drawn no differently, so nothing below can fail"
+        );
+        app.on_pointer(PointerEvent::Pressed {
+            button: PointerButton::Right,
+            position: over_the_cube,
+            size: SIZE,
+        });
+        app.on_pointer(PointerEvent::Released { button: PointerButton::Right });
+        assert!(app.cube_hover.is_some(), "the fixture is not over the cube");
+        assert!(app.cube_menu.is_some(), "the fixture did not open the cube's menu");
+
+        update(app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert!(app.cube_hover.is_none(), "the cube remembers a part the pointer has left");
+        assert!(
+            drawn(app) == unlit,
+            "a cube face is still drawn lit under a pointer that is no longer over it"
+        );
+        assert!(app.cube_menu.is_none(), "the cube's menu stayed up at a pixel that has moved");
+    }
+
+    /// **A change accepted under a card ends a cut that was being drawn.**
+    ///
+    /// A card does not always mean the gesture under it is over. One can go
+    /// up with the mouse button still down, because not every card is raised
+    /// by a press: an import that finishes asks which way is up over whatever
+    /// was being held. And one can come down without ending what is under
+    /// it: Escape cancels the unsaved-work prompt without touching the drag,
+    /// and the lasso carries on. A change of scale in between is accepted,
+    /// because a card is up -- and the path then held points in the old
+    /// scale's pixels with new ones arriving after them, and the release cut
+    /// along a line nobody drew.
+    ///
+    /// The prompt is the card used here, raised by sending the request to
+    /// close with the button down, because it is the one that Escape takes
+    /// away while leaving the gesture, and that is what the control needs.
+    /// The control is the same sequence without the change: the path comes
+    /// back whole and the release cuts. So what the step throws away was a
+    /// gesture that would have gone on, and not one that was dead already.
+    #[test]
+    fn a_scale_change_under_a_card_ends_a_cut_drawn_in_the_old_scale() {
+        use crate::interface::ScaleStep;
+
+        fn half_a_cut_under_the_prompt() -> Brokkr {
+            let mut app = app_with_unsaved_work();
+            update(&mut app, Message::ToolChanged(Tool::Cut));
+            press(&mut app, Vector::new(80.0, 300.0));
+            app.on_pointer(PointerEvent::Moved { position: Vector::new(400.0, 270.0), size: SIZE });
+            update(&mut app, Message::CloseRequested(iced::window::Id::unique()));
+            assert!(app.confirm.is_some(), "the fixture raised no prompt");
+            assert!(
+                matches!(app.drag.map(|drag| drag.kind), Some(DragKind::Cutting)),
+                "the prompt ended the cut, so there is nothing under it to test"
+            );
+            assert_eq!(app.cut_path.len(), 2, "the fixture drew no path");
+            app
+        }
+        let bricks = |app: &Brokkr| app.doc.active_volume().brick_coords().count();
+
+        let mut resumed = half_a_cut_under_the_prompt();
+        let before = bricks(&resumed);
+        update(&mut resumed, Message::MenuClosed);
+        assert!(resumed.confirm.is_none(), "escape did not cancel the prompt");
+        resumed.on_pointer(PointerEvent::Moved { position: Vector::new(700.0, 240.0), size: SIZE });
+        release(&mut resumed);
+        assert_ne!(
+            bricks(&resumed),
+            before,
+            "the control failed: a cut carried on after the prompt removed nothing ({})",
+            resumed.status
+        );
+
+        let mut app = half_a_cut_under_the_prompt();
+        let before = bricks(&app);
+        let entries = app.history.stats().undo_entries;
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert_eq!(app.scale_factor(), 1.25, "the step was refused under the card");
+        assert!(app.drag.is_none(), "a cut measured in the old scale's pixels is still held");
+        assert!(app.cut_path.is_empty(), "its path is still there for the next cut to start from");
+        assert_eq!(app.tool, Tool::Cut, "ending the gesture disarmed the tool as well");
+
+        // The button is still down when the prompt goes, and what arrives
+        // next is in the new scale's pixels: the same place on the screen,
+        // four fifths of the number.
+        update(&mut app, Message::MenuClosed);
+        app.on_pointer(PointerEvent::Moved {
+            position: Vector::new(560.0, 192.0),
+            size: Vector::new(640.0, 480.0),
+        });
+        release(&mut app);
+        assert_eq!(bricks(&app), before, "a cut was made from a path drawn in two scales");
+        assert_eq!(app.history.stats().undo_entries, entries, "and it left an undo step");
+    }
+
+    /// The whole display line, in each state it can be in, read out of the
+    /// real diagnostics.
+    ///
+    /// The numbers are a 1024x768 layout on a display the system scales to
+    /// 150%, which is 1536x1152 physical pixels. After a step to 125% the
+    /// window is the same pixels, iced lays it out at 1.5 x 1.25 = 1.875, and
+    /// the system's own scale must still read 1.50: that it does is the proof
+    /// the two factors are being told apart and not merely printed.
+    ///
+    /// **Between the step and the next frame the line says it does not know.**
+    /// The factor on record then was measured with the old scale, and divided
+    /// by the new one it would report a system scale of 1.20 that no display
+    /// was ever set to.
+    #[test]
+    fn the_diagnostics_name_the_interface_scale_the_system_scale_and_the_window() {
+        let display_line = |app: &Brokkr| {
+            let report = app.diagnostics();
+            let lines: Vec<&str> = report.lines().collect();
+            let at = lines
+                .iter()
+                .position(|line| line.starts_with("display:"))
+                .unwrap_or_else(|| panic!("the diagnostics have no display line:\n{report}"));
+            assert!(
+                lines[at - 1].starts_with("wgpu:"),
+                "the display line does not follow the adapter's:\n{report}"
+            );
+            lines[at].to_string()
+        };
+        let drawn_at = |app: &Brokkr, factor: f32| {
+            app.shared.set_surface(crate::viewport::Surface {
+                window: (1536, 1152),
+                factor,
+                viewport: Vec2::new(SIZE.x, SIZE.y),
+            });
+        };
+        let mut app = app();
+
+        assert_eq!(
+            display_line(&app),
+            "display: interface scale 100%, os scale and window size not known yet \
+             (no frame drawn)"
+        );
+
+        drawn_at(&app, 1.5);
+        assert_eq!(
+            display_line(&app),
+            "display: interface scale 100%, os scale 1.50, window 1536x1152 px, layout 1024x768"
+        );
+
+        key(&mut app, "+", command());
+        assert_eq!(
+            display_line(&app),
+            "display: interface scale 125%, os scale and window size not known yet \
+             (no frame drawn)",
+            "a factor measured with the old scale was divided by the new one"
+        );
+
+        drawn_at(&app, 1.875);
+        assert_eq!(
+            display_line(&app),
+            "display: interface scale 125%, os scale 1.50, window 1536x1152 px, layout 819x614"
+        );
+    }
+
+    /// **The test builder must not read the scale from this machine.**
+    ///
+    /// Same trap as the welcome flag, the account and the palette: `new` is
+    /// handed what `main` read from `interface.conf`, and `with_devices` must
+    /// read nothing, or every test above that starts from "100%" passes or
+    /// fails on what the developer running the suite finds comfortable to
+    /// read.
+    #[test]
+    fn an_application_built_for_tests_starts_at_the_default_scale() {
+        let app = app();
+        assert_eq!(app.interface_scale, crate::interface::Scale::DEFAULT);
+        assert_eq!(app.scale_factor(), 1.0);
+    }
+
+    /// Every card and menu the scale buttons have to work over or beside, with
+    /// its tree built at every step of the table.
+    ///
+    /// **Built and dropped, and that is all this one claims.** It catches a
+    /// tree that panics on the way up -- a state none of the other builders
+    /// reach, such as the stepper at the far end of the table inside each of
+    /// its two homes -- and it says nothing about where anything lands. Where
+    /// things land is asked of the laid-out tree, in `panel.rs`'s own tests.
+    ///
+    /// What makes it worth having is the second assertion of each pair: a
+    /// state that was not actually raised builds the plain window instead,
+    /// and that would pass for ever. The scale is stepped BEFORE the state is
+    /// raised, because a change of scale closes the tool menu -- stepping
+    /// afterwards would build five trees without the menu this is named for.
+    ///
+    /// The recent list is full because the File menu's height is the list's
+    /// length, and a full one is what stops fitting first.
+    #[test]
+    fn every_card_and_menu_still_builds_at_every_scale() {
+        use crate::interface::ScaleStep;
+        use brokkr_core::PrimitiveKind;
+
+        fn two_bodies_with_the_upper_one_selected(app: &mut Brokkr) {
+            update(app, Message::PrimitiveAdded(PrimitiveKind::Cube));
+            let upper = app.doc.nodes()[0].id;
+            update(app, Message::BodySelected(upper));
+        }
+        fn a_full_recent_list(app: &mut Brokkr) {
+            // A list with no file behind it, so recording into it writes
+            // nothing anywhere.
+            let mut recent = crate::recent::Recent::load_from(None);
+            for index in 0..10 {
+                recent.record(&crate::paths::absolute(&format!("models/sculpt-{index}.brokkr")));
+            }
+            app.recent = recent;
+        }
+
+        type State = (&'static str, fn(&mut Brokkr), fn(&Brokkr) -> bool);
+        let states: [State; 10] = [
+            ("the welcome screen", |app| app.welcome = true, |app| app.welcome),
+            (
+                "the unsaved-work prompt",
+                |app| {
+                    press(app, centre_of_viewport());
+                    release(app);
+                    update(app, Message::NewSculpt);
+                },
+                |app| app.confirm.is_some(),
+            ),
+            (
+                "the delete prompt",
+                |app| {
+                    two_bodies_with_the_upper_one_selected(app);
+                    app.delete_prompt_bytes = 0;
+                    update(app, Message::BodyDeleted);
+                },
+                |app| app.pending_delete.is_some(),
+            ),
+            (
+                "the merge prompt",
+                |app| {
+                    two_bodies_with_the_upper_one_selected(app);
+                    app.merge_prompt_bytes = 0;
+                    update(app, Message::BodyMergedDown);
+                },
+                |app| app.pending_merge.is_some(),
+            ),
+            (
+                "the split preview",
+                |app| {
+                    // One body in two loose parts: a cube placed clear of the
+                    // ball and merged into it.
+                    two_bodies_with_the_upper_one_selected(app);
+                    update(app, Message::BodyMergedDown);
+                    update(app, Message::BodySplit);
+                },
+                |app| app.pending_split.is_some(),
+            ),
+            (
+                // With a description typed, which is what adds the payload
+                // preview and makes this the tallest of the fixed cards.
+                "the bug report",
+                |app| {
+                    update(app, Message::BugReportOpened);
+                    if let Some(draft) = &mut app.bug_report {
+                        draft.description = iced::widget::text_editor::Content::with_text(
+                            "the text is too small to read",
+                        );
+                    }
+                },
+                |app| app.assemble_report().is_some(),
+            ),
+            (
+                "the orientation prompt",
+                |app| app.adopt_import(imported_with(Some(brokkr_core::Facing::Back))),
+                |app| app.orient_prompt.is_some(),
+            ),
+            (
+                "the File menu",
+                |app| {
+                    a_full_recent_list(app);
+                    update(app, Message::TopMenuToggled(TopMenu::File));
+                },
+                |app| app.top_menu == Some(TopMenu::File) && app.recent.paths().len() == 10,
+            ),
+            (
+                "the Help menu",
+                |app| {
+                    a_full_recent_list(app);
+                    update(app, Message::TopMenuToggled(TopMenu::Help));
+                },
+                |app| app.top_menu == Some(TopMenu::Help),
+            ),
+            (
+                "the tool menu while masking",
+                |app| {
+                    update(app, Message::ToolChanged(Tool::Mask));
+                    app.on_pointer(PointerEvent::Pressed {
+                        button: PointerButton::Right,
+                        position: centre_of_viewport(),
+                        size: SIZE,
+                    });
+                    app.on_pointer(PointerEvent::Released { button: PointerButton::Right });
+                },
+                |app| app.menu.is_some() && app.tool == Tool::Mask,
+            ),
+        ];
+
+        for (steps, percent) in [100_u16, 125, 150, 175, 200].into_iter().enumerate() {
+            for (what, raise, raised) in states {
+                let mut app = app();
+                for _ in 0..steps {
+                    update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+                }
+                assert_eq!(
+                    app.interface_scale.percent(),
+                    percent,
+                    "{steps} steps up did not arrive at {percent}%"
+                );
+
+                raise(&mut app);
+                assert!(
+                    raised(&app),
+                    "{what} was not raised at {percent}%, so the tree built here is not its own: \
+                     {}",
+                    app.status
+                );
+                drop(app.view());
+            }
+        }
     }
 
     // --- the recent list and the crash net -----------------------------------
@@ -15669,7 +16858,7 @@ mod export_tests {
     fn the_diagnostics_carry_what_a_bug_report_needs() {
         let app = app();
         let report = app.diagnostics();
-        for expected in ["BrokkrSculpt", "model:", "view:", "tablet:", "spacemouse:"] {
+        for expected in ["BrokkrSculpt", "display:", "model:", "view:", "tablet:", "spacemouse:"] {
             assert!(report.contains(expected), "diagnostics are missing {expected}:\n{report}");
         }
         // The platform line is one or the other, never neither. `session:`
@@ -19609,6 +20798,7 @@ mod body_panel_tests {
             &mut app,
             Message::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 modifiers: iced::keyboard::Modifiers::default(),
             },
         );
@@ -19925,6 +21115,7 @@ mod rename_tests {
                     app,
                     Message::KeyPressed {
                         key: iced::keyboard::Key::Character("2".into()),
+                        modified_key: iced::keyboard::Key::Character("2".into()),
                         modifiers: iced::keyboard::Modifiers::empty(),
                     },
                 );
@@ -20159,10 +21350,11 @@ mod rename_tests {
     /// on; a message wrongly left out closes the field mid-word.
     #[test]
     fn only_the_field_its_keys_and_the_ambient_ticks_keep_a_rename_open() {
-        let keeps: [Message; 6] = [
+        let keeps: [Message; 8] = [
             Message::BodyRenameEdited("half a name".to_string()),
             Message::KeyPressed {
                 key: iced::keyboard::Key::Character("1".into()),
+                modified_key: iced::keyboard::Key::Character("1".into()),
                 modifiers: iced::keyboard::Modifiers::empty(),
             },
             Message::MenuClosed,
@@ -20172,6 +21364,11 @@ mod rename_tests {
                 size: iced::Vector::new(800.0, 600.0),
             }),
             Message::Pointer(PointerEvent::Released { button: PointerButton::Left }),
+            // Layout. The window sends the first by itself while it is being
+            // resized, and the second is how somebody makes the field they
+            // are typing in large enough to read.
+            Message::TimelineResized(640.0),
+            Message::InterfaceScaleStepped(crate::interface::ScaleStep::Larger),
         ];
         for message in keeps {
             assert!(keeps_the_rename_open(&message), "{message:?} closed the rename field");
@@ -24043,5 +25240,360 @@ mod gizmo_tests {
         // And the placement is still exactly a translation, so both stayed on
         // the exact route.
         assert!(!both.route(app.doc.voxel_size()).is_lossy());
+    }
+
+    /// The two layout messages, as the window really sends them.
+    fn layout_messages() -> [Message; 2] {
+        [
+            Message::TimelineResized(640.0),
+            Message::InterfaceScaleStepped(crate::interface::ScaleStep::Larger),
+        ]
+    }
+
+    /// **Resizing the window, or the interface, is not the user acting on the
+    /// document**, so it must neither close a gizmo session nor commit a name
+    /// somebody is half way through typing.
+    ///
+    /// The session here has a move in it, because that is the one with
+    /// something to lose: closing it pushes the placement so far as an undo
+    /// step of its own and arms a fresh gizmo, so the next undo takes back
+    /// half a gesture. The count of undo entries is what tells a session that
+    /// survived from one that was quietly committed and reopened -- a gizmo is
+    /// armed either way.
+    ///
+    /// `Undo` is the control for both halves. It is on neither list, and it
+    /// does end the session and does commit the name, so the assertions above
+    /// it are capable of failing.
+    #[test]
+    fn a_layout_message_neither_ends_a_gizmo_session_nor_commits_a_rename() {
+        let mut session = app();
+        let mut naming = app();
+
+        let before = field(&session);
+        arm(&mut session);
+        drag_the_x_arrow(&mut session, 120.0);
+        assert_ne!(field(&session), before, "the fixture did not move the body");
+        let placement = session.gizmo.expect("armed").placement;
+        let entries = session.history.stats().undo_entries;
+
+        for message in layout_messages() {
+            let what = format!("{message:?}");
+            update(&mut session, message);
+            assert_eq!(
+                session.history.stats().undo_entries,
+                entries,
+                "{what} committed the session so far as an undo step of its own"
+            );
+            assert_eq!(
+                session.gizmo.map(|gizmo| gizmo.placement),
+                Some(placement),
+                "{what} replaced the gizmo session with a fresh one"
+            );
+        }
+        assert_eq!(session.scale_factor(), 1.25, "the scale message was refused, proving nothing");
+
+        update(&mut session, Message::Undo);
+        assert_eq!(field(&session), before, "the control failed: undo did not end the session");
+
+        // The rename, with the gizmo up as well so the two are seen to coexist.
+        let body = naming.doc.active();
+        let name_of = |app: &Brokkr| app.doc.node(body).expect("the body is there").name.clone();
+        let original = name_of(&naming);
+        arm(&mut naming);
+        update(&mut naming, Message::BodyRenameBegan(body));
+        update(&mut naming, Message::BodyRenameEdited("half a name".to_string()));
+        let typing = Some((body, "half a name".to_string()));
+        assert_eq!(naming.renaming, typing, "the fixture opened no rename");
+
+        for message in layout_messages() {
+            let what = format!("{message:?}");
+            update(&mut naming, message);
+            assert_eq!(naming.renaming, typing, "{what} closed the field somebody was typing in");
+            assert_eq!(name_of(&naming), original, "{what} committed a half-typed name");
+            assert!(naming.gizmo.is_some(), "{what} left no gizmo");
+        }
+
+        update(&mut naming, Message::Undo);
+        assert!(naming.renaming.is_none(), "the control failed: undo left the field open");
+        assert!(
+            naming.history.can_redo(),
+            "the control failed: undo committed no rename, so there was nothing for it to undo"
+        );
+    }
+
+    /// How far the gizmo's geometry reaches from its own origin, in world
+    /// units. It is drawn a fixed number of PIXELS across, so this is the one
+    /// number that says what viewport size it was built for.
+    fn gizmo_reach(app: &Brokkr) -> f32 {
+        let origin = app.gizmo.expect("armed").origin();
+        let batch = app.shared.gizmo_snapshot();
+        batch
+            .lines
+            .iter()
+            .chain(&batch.surfaces)
+            .map(|vertex| Vec3::from_array(vertex.position).distance(origin))
+            .fold(0.0, f32::max)
+    }
+
+    /// What the render callback publishes each frame, at a viewport of this
+    /// size.
+    fn frame_drawn_at(app: &mut Brokkr, viewport: Vec2) {
+        app.shared.set_surface(crate::viewport::Surface {
+            window: (1536, 1152),
+            factor: 1.5,
+            viewport,
+        });
+        update(app, Message::Frame);
+    }
+
+    /// **A resize with a still pointer reaches the gizmo within a frame.**
+    ///
+    /// The gizmo is a fixed number of pixels across, converted to world units
+    /// through the viewport's height, and the application used to learn that
+    /// height from pointer events alone. A window resized from the keyboard,
+    /// or an interface rescaled by a chord, sends none -- so the gizmo stayed
+    /// the size the old viewport wanted while a press was judged against the
+    /// new one, and the handles were not where they were drawn.
+    ///
+    /// Half the height means each pixel covers twice the world, so the same
+    /// gizmo reaches twice as far: that factor of two is the assertion.
+    ///
+    /// Two controls. A frame at the size already held must change nothing,
+    /// or this would pass on a rebuild that happens every frame. And a view
+    /// squeezed to nothing must be ignored, not adopted.
+    #[test]
+    fn the_gizmo_is_rebuilt_when_the_viewport_changes_size_without_the_pointer() {
+        let mut app = app();
+        arm(&mut app);
+        let at_full_height = gizmo_reach(&app);
+        assert!(at_full_height > 0.0, "the armed gizmo drew nothing to measure");
+        let drawn = app.shared.gizmo_snapshot();
+
+        frame_drawn_at(&mut app, Vec2::new(SIZE.x, SIZE.y));
+        assert_eq!(app.shared.gizmo_snapshot().lines, drawn.lines, "the same size was redrawn");
+        assert_eq!(app.shared.gizmo_snapshot().surfaces, drawn.surfaces);
+
+        // What going from 100% to 200% does to the room the view is given.
+        frame_drawn_at(&mut app, Vec2::new(SIZE.x / 2.0, SIZE.y / 2.0));
+        assert_eq!(app.viewport_size, Vec2::new(400.0, 300.0), "the new size was not adopted");
+        let at_half_height = gizmo_reach(&app);
+        assert!(
+            (at_half_height / at_full_height - 2.0).abs() < 0.01,
+            "half the height should reach twice as far: {at_full_height} became {at_half_height}"
+        );
+
+        frame_drawn_at(&mut app, Vec2::ZERO);
+        assert_eq!(app.viewport_size, Vec2::new(400.0, 300.0), "a view of no size was adopted");
+        assert_eq!(gizmo_reach(&app), at_half_height, "the gizmo was rebuilt for no view at all");
+    }
+
+    /// **The other route, and the reason the frame tick alone is not enough.**
+    ///
+    /// A pointer event carries the viewport's size, and can be the first
+    /// thing to carry a new one. When it merely STORED that size, the frame
+    /// tick that followed compared the published size against the stored one,
+    /// found them equal, and rebuilt nothing: the pointer had hidden the
+    /// change from the only code that acted on it.
+    ///
+    /// The pointer is parked in a corner, off the gizmo, before and after. A
+    /// move that changed which handle is lit would rebuild the gizmo for that
+    /// reason, and this would pass without the size having anything to do
+    /// with it.
+    #[test]
+    fn a_pointer_event_that_brings_a_new_viewport_size_rebuilds_the_gizmo_too() {
+        let mut app = app();
+        arm(&mut app);
+        let corner = Vector::new(2.0, 2.0);
+        app.on_pointer(PointerEvent::Moved { position: corner, size: SIZE });
+        assert_eq!(app.gizmo.expect("armed").hovered, None, "the corner is on a handle");
+        let at_full_height = gizmo_reach(&app);
+
+        app.on_pointer(PointerEvent::Moved {
+            position: corner,
+            size: Vector::new(SIZE.x / 2.0, SIZE.y / 2.0),
+        });
+
+        assert_eq!(app.gizmo.expect("armed").hovered, None, "the corner is on a handle");
+        let at_half_height = gizmo_reach(&app);
+        assert!(
+            (at_half_height / at_full_height - 2.0).abs() < 0.01,
+            "the pointer brought half the height and the gizmo did not follow: \
+             {at_full_height} became {at_half_height}"
+        );
+
+        // A press carries a size as well, and has its own line that adopts
+        // it. The right button, because in that corner it starts an orbit and
+        // touches nothing of the gizmo's: a left press there would choose a
+        // body or refuse, and the question is only whether the size arrived.
+        //
+        // The wheel is the third event with a size and is not asked. It moves
+        // the camera, which rebuilds the gizmo whatever became of the size,
+        // so it could not fail.
+        let mut app = self::app();
+        arm(&mut app);
+        app.on_pointer(PointerEvent::Moved { position: corner, size: SIZE });
+        let at_full_height = gizmo_reach(&app);
+        app.on_pointer(PointerEvent::Pressed {
+            button: PointerButton::Right,
+            position: corner,
+            size: Vector::new(SIZE.x / 2.0, SIZE.y / 2.0),
+        });
+        let at_half_height = gizmo_reach(&app);
+        assert!(
+            (at_half_height / at_full_height - 2.0).abs() < 0.01,
+            "a press brought half the height and the gizmo did not follow: \
+             {at_full_height} became {at_half_height}"
+        );
+        app.on_pointer(PointerEvent::Released { button: PointerButton::Right });
+    }
+
+    /// **A handle the pointer was resting on is put out by a change of
+    /// scale**, as the cube's lit face is and for the same reason.
+    ///
+    /// The layout moves and the pointer does not, so the handle is no longer
+    /// under it -- and nothing says so, because a change of layout sends no
+    /// pointer event. The frame that follows rebuilds the gizmo at its new
+    /// size with whatever is recorded as hovered, so a handle left recorded
+    /// was drawn lit beside the pointer until the mouse was next touched.
+    ///
+    /// Asked of what is drawn, against the gizmo as it was published before
+    /// the pointer arrived. The control is a reset at the default, which is
+    /// the same message and changes nothing.
+    #[test]
+    fn a_scale_change_puts_out_the_handle_the_pointer_was_resting_on() {
+        use crate::interface::ScaleStep;
+        let drawn = |app: &Brokkr| {
+            let gizmo = app.shared.gizmo_snapshot();
+            (gizmo.lines, gizmo.surfaces)
+        };
+
+        let mut app = app();
+        arm(&mut app);
+        let unlit = drawn(&app);
+        let (grip, _) = x_shaft_grip(&app);
+        moved(&mut app, grip);
+        let on_the_x_arrow = Some(gizmo::Handle::Axis(0));
+        assert_eq!(app.gizmo.expect("armed").hovered, on_the_x_arrow, "the fixture lit no handle");
+        let lit = drawn(&app);
+        assert!(lit != unlit, "a lit handle is drawn no differently, so nothing below can fail");
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Reset));
+        assert_eq!(
+            app.gizmo.expect("armed").hovered,
+            on_the_x_arrow,
+            "a reset that changed nothing put the handle out anyway"
+        );
+        assert!(drawn(&app) == lit);
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert_eq!(app.scale_factor(), 1.25, "the step was refused, proving nothing");
+        assert_eq!(
+            app.gizmo.expect("still armed").hovered,
+            None,
+            "the gizmo remembers a handle the pointer has left"
+        );
+        assert!(drawn(&app) == unlit, "the handle is still drawn lit");
+    }
+
+    /// **A handle held when a card went up is let go by a change of scale.**
+    ///
+    /// The second gesture that measures against a pixel it stored: a handle
+    /// drag is absolute from where the button went down. The unsaved-work
+    /// prompt, raised here by sending the request to close while the button
+    /// is held, goes up over the drag and leaves it, Escape cancels the
+    /// prompt and leaves it too, and the next motion is measured from the old
+    /// scale's pixel to a new scale's one. The body jumped by the difference
+    /// and the release baked it. What raises a card over a held button when
+    /// no test does is said on `step_interface_scale`.
+    ///
+    /// The control is the same sequence without the change of scale, in
+    /// which the drag does carry on and does move the body: what the step
+    /// ends is a live gesture.
+    #[test]
+    fn a_scale_change_under_a_card_ends_a_handle_drag_measured_in_the_old_scale() {
+        use crate::interface::ScaleStep;
+
+        /// A handle pressed and held, and then the prompt raised over it.
+        /// Returns where the press was and which way the shaft runs.
+        fn a_handle_held_under_the_prompt() -> (Brokkr, Vec2, Vec2) {
+            let mut app = app();
+            arm(&mut app);
+            // Something to lose, or closing the window would not ask.
+            drag_the_x_arrow(&mut app, 60.0);
+            let (grip, along) = x_shaft_grip(&app);
+            moved(&mut app, grip);
+            app.on_pointer(PointerEvent::Pressed {
+                button: PointerButton::Left,
+                position: Vector::new(grip.x, grip.y),
+                size: SIZE,
+            });
+            update(&mut app, Message::CloseRequested(iced::window::Id::unique()));
+            assert!(app.confirm.is_some(), "the fixture raised no prompt: {}", app.status);
+            assert!(
+                matches!(app.drag.map(|drag| drag.kind), Some(DragKind::Transforming(_))),
+                "the prompt ended the drag, so there is nothing under it to test"
+            );
+            (app, grip, along)
+        }
+
+        let (mut resumed, grip, along) = a_handle_held_under_the_prompt();
+        let before = field(&resumed);
+        update(&mut resumed, Message::MenuClosed);
+        assert!(resumed.confirm.is_none(), "escape did not cancel the prompt");
+        moved(&mut resumed, grip + along * 80.0);
+        resumed.on_pointer(PointerEvent::Released { button: PointerButton::Left });
+        assert_ne!(
+            field(&resumed),
+            before,
+            "the control failed: a drag carried on after the prompt moved nothing"
+        );
+
+        let (mut app, grip, along) = a_handle_held_under_the_prompt();
+        let before = field(&app);
+        let entries = app.history.stats().undo_entries;
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert_eq!(app.scale_factor(), 1.25, "the step was refused under the card");
+        assert!(app.drag.is_none(), "a handle drag measured from an old pixel is still held");
+
+        // The button is still down when the prompt goes. The same motion as
+        // the control's, as the larger layout reports it.
+        update(&mut app, Message::MenuClosed);
+        let at = (grip + along * 80.0) / 1.25;
+        app.on_pointer(PointerEvent::Moved {
+            position: Vector::new(at.x, at.y),
+            size: Vector::new(SIZE.x / 1.25, SIZE.y / 1.25),
+        });
+        app.on_pointer(PointerEvent::Released { button: PointerButton::Left });
+        assert!(field(&app) == before, "a drag measured across two scales moved the body");
+        assert_eq!(app.history.stats().undo_entries, entries, "and it left an undo step");
+
+        // And a handle still GRABBED under a card, with a placement half
+        // made. Every card today is raised by a message that closes the
+        // session first, so the field is set by hand to stand for one that
+        // did not: a drag ended with its handle left grabbed is a gizmo that
+        // stays lit and floats away from its body.
+        let mut app = self::app();
+        arm(&mut app);
+        let (grip, along) = x_shaft_grip(&app);
+        moved(&mut app, grip);
+        app.on_pointer(PointerEvent::Pressed {
+            button: PointerButton::Left,
+            position: Vector::new(grip.x, grip.y),
+            size: SIZE,
+        });
+        moved(&mut app, grip + along * 80.0);
+        let held = app.gizmo.expect("armed");
+        assert!(held.grabbed.is_some(), "the fixture grabbed no handle");
+        assert_ne!(held.placement, held.pinned, "the fixture moved nothing");
+        app.welcome = true;
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        let let_go = app.gizmo.expect("still armed");
+        assert!(app.drag.is_none(), "the drag is still held");
+        assert_eq!(let_go.grabbed, None, "the handle is still grabbed with no drag to release it");
+        assert_eq!(
+            let_go.placement, held.pinned,
+            "the placement half made was kept, and not put back to where the press found it"
+        );
     }
 }

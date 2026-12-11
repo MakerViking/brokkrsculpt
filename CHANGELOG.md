@@ -50,6 +50,32 @@ real hardware.
 
 ### Added
 
+- **The whole interface can be made larger.** Press **A+** at the top of the
+  welcome screen or of the **Help** menu, or hold **ctrl** (**cmd** on a Mac)
+  and press `+`. Text, icons, buttons, panels and menus all grow together, a
+  step at a time.
+
+  **A-** or **ctrl** `-` steps back down, and **ctrl** `0` returns to normal.
+  The keys work with any dialog open, so there's a way back from a size that
+  turned out too big. The one exception is a text box you are typing in, which
+  may take the key as a character: click outside the box first.
+
+  The choice is kept in `interface.conf` beside your other settings and is
+  still there next time you start. It multiplies whatever scaling your system
+  already applies, and the model is still drawn at the screen's full
+  resolution. Above the normal size the window opens filling the screen,
+  because a larger interface needs the room.
+
+  Someone on Windows asked for this because they couldn't read the text, and
+  they were right that there was no way to change it. They also said the
+  contrast is low. That's true of the faintest text, and this build doesn't
+  change it.
+
+  Driven on Linux (KDE Wayland, display scaling 1.5) at every step: the brush,
+  the move handles, the cube and the menus all land under the pointer, and
+  every dialog can still be reached at the largest size. Windows, where the
+  request came from, and macOS have not been tried on real hardware yet.
+
 - **Your own filaments in the exported 3MF.** A new **FILAMENT** section in the
   properties panel shows what is loaded in each of the printer's slots, and
   **Sync filaments from printer** reads it straight off a Snapmaker U1 over the
@@ -81,6 +107,36 @@ real hardware.
   form comes out as a curve.
 
 ### Fixed
+
+- **A dialog or menu taller than its window now scrolls.** In a short window
+  the welcome screen lost its Close button and both ticks, the right-click
+  menu lost its last rows while masking, and the bug report lost Send and
+  Cancel with no other way out. Each now scrolls instead of dropping what
+  didn't fit.
+
+- **A long file name can no longer push minimise, maximise and close off the
+  title bar.** The name is cut short instead, and a long status message stops
+  at two lines. The bar is the same height whichever it shows, so the viewport
+  under it no longer moves when a long message arrives.
+
+- **"Smooth" no longer runs into "Linear" in the right-click menu.** The four
+  falloff buttons there were narrower than their longest label, which was
+  drawn across the edge of the button beside it. Each label now has the whole
+  width of its own button.
+
+- **The bug report's preview no longer hides the end of each line under its
+  scrollbar.** The box that shows exactly what will be sent drew its scrollbar
+  over the last character or two of every full line. The text now wraps beside
+  the bar.
+
+- **Resizing the window no longer cuts a move in two or commits a half-typed
+  name.** With the move gizmo up, a resize closed the move as its own undo
+  step, and a name being typed in the BODIES list was taken as finished. The
+  gizmo is also redrawn for the new window size straight away.
+
+- **A click on an empty part of the File or Help menu no longer goes through
+  it.** It used to close the menu, or land on the timeline when that was
+  behind.
 
 - **Windows said "no tablet found" to everyone.** The PEN panel and the bug
   report read a device list that only the Linux scanner ever filled, so on
@@ -171,6 +227,10 @@ real hardware.
 
 ### Changed
 
+- **Bug reports now say how the display is set up:** the interface scale, the
+  system's display scaling and the window size. The report that asked for
+  larger text carried none of them, so nobody could tell how small the text
+  was on that screen.
 - **An imported model now arrives at a size you can work with.** A generative
   export carries no units and lands about two millimetres across, which is far
   too small to sculpt and was being taken at face value. It is now recognised

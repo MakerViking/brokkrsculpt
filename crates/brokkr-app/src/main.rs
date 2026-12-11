@@ -41,6 +41,7 @@ mod icon;
 // instead, which is separate work rather than a port of this.
 #[cfg(target_os = "linux")]
 mod input_watch;
+mod interface;
 mod logo;
 mod message;
 mod navcube;
@@ -146,10 +147,28 @@ fn main() -> iced::Result {
     )
     .init();
 
-    iced::application(Brokkr::new, Brokkr::update, Brokkr::view)
+    // **Read once, here, and handed to both things that need it.** The
+    // window's settings are built before the application's state exists, and
+    // they need the scale: see `interface::launch_window`. The state needs it
+    // too, and is given this value where it used to read the file again. iced
+    // sizes the window from the settings and scales it by what the state
+    // answers (`iced_winit-0.14.0/src/lib.rs:1391`, `conversion.rs:39-43`),
+    // so two reads that disagreed opened a window sized for one scale and
+    // laid out at another -- and a second copy of the application stepping
+    // the scale in between is all that takes. iced boots through any closure
+    // that returns the state (`iced-0.14.0/src/application.rs:540-548`), so
+    // the value can simply be carried in.
+    let scale = interface::load();
+    let (size, maximized) = interface::launch_window(scale);
+
+    iced::application(move || Brokkr::new(scale), Brokkr::update, Brokkr::view)
         .title(Brokkr::title)
         .subscription(Brokkr::subscription)
         .theme(app_theme)
+        // The interface scale. iced multiplies the system's own factor by
+        // this and lays out again whenever the answer changes, so the hook is
+        // the whole of the wiring.
+        .scale_factor(Brokkr::scale_factor)
         .default_font(theme::FONT)
         .antialiasing(true)
         // The close button must not end the process on its own: unsaved work
@@ -161,6 +180,16 @@ fn main() -> iced::Result {
         // SindriCAD does, so there is one bar instead of two. `panel.rs`'s
         // `header` carries the move, maximise, minimise and close that the
         // decoration would have provided.
-        .window(iced::window::Settings { decorations: false, ..Default::default() })
+        //
+        // The size is iced's default divided by the interface scale, because
+        // iced multiplies it back before asking for the window
+        // (`iced_winit-0.14.0/src/conversion.rs:39-42`): the window opens the
+        // size it always has, and above 100% it opens maximised as well.
+        .window(iced::window::Settings {
+            decorations: false,
+            size,
+            maximized,
+            ..Default::default()
+        })
         .run()
 }

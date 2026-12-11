@@ -143,6 +143,33 @@ impl Default for PaintView {
     }
 }
 
+/// What the last frame was drawn at: the window, the factor it was laid out
+/// with, and the room the 3D view was given.
+///
+/// **Only the render callback can know any of this.** The application never
+/// sees the window: iced owns it, and what reaches `update` is messages. But
+/// `prepare` is handed the window's physical size, the factor iced laid it
+/// out with and this widget's bounds on every frame, so it publishes them
+/// here, the way it publishes the adapter.
+///
+/// Two readers, for two different reasons. The diagnostics want `window` and
+/// `factor`, because a report about text being too small cannot be read
+/// without knowing how the display is scaled. The application wants
+/// `viewport`, because it sizes the gizmo in pixels and otherwise only learns
+/// the viewport's size from a pointer event -- which a window resized, or an
+/// interface rescaled, from the keyboard never sends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Surface {
+    /// The whole window, in physical pixels.
+    pub window: (u32, u32),
+    /// What iced laid the window out with: the system's own factor times the
+    /// interface scale.
+    pub factor: f32,
+    /// The 3D view's size, in layout pixels. The unit every pointer event
+    /// arrives in, so the two can be compared.
+    pub viewport: glam::Vec2,
+}
+
 /// The hand off between the application and the render callbacks.
 #[derive(Debug, Default)]
 pub struct SharedFrame {
@@ -166,6 +193,19 @@ pub struct SharedFrame {
     /// pipeline is built. The application cannot ask wgpu directly -- iced owns
     /// the adapter -- and it is the first thing a bug report needs.
     adapter: Mutex<Option<String>>,
+    /// What the last frame was drawn at, or `None` when that is not known:
+    /// before the first frame, and from [`SharedFrame::forget_surface`] until
+    /// the next. See [`Surface`].
+    surface: Mutex<Option<Surface>>,
+    /// The 3D view's size, held from the frame it CHANGED on until the
+    /// application takes it.
+    ///
+    /// A change and not the current value, and the difference is the point.
+    /// The application also learns the size from pointer events, and those
+    /// are the fresher source whenever there is one. A value it could read
+    /// every frame would overwrite a pointer's newer size with the size of a
+    /// frame drawn before it; a change that is reported once cannot.
+    viewport_change: Mutex<Option<glam::Vec2>>,
     /// The brush ring and the mirror planes, rebuilt by the application
     /// whenever something they depend on changes.
     overlay: Mutex<OverlayBatch>,
@@ -263,6 +303,14 @@ impl SharedFrame {
         self.gizmo.lock().expect("shared frame poisoned").clone()
     }
 
+    /// And for the navigation cube, whose lit part exists nowhere else: the
+    /// application keeps which part the pointer is over, and what is drawn for
+    /// it is only ever in this batch.
+    #[cfg(test)]
+    pub fn cube_snapshot(&self) -> OverlayBatch {
+        self.cube.lock().expect("shared frame poisoned").clone()
+    }
+
     /// The GPU iced chose, for diagnostics. "unknown" until the first frame.
     pub fn adapter_summary(&self) -> String {
         self.adapter
@@ -277,6 +325,54 @@ impl SharedFrame {
         if held.is_none() {
             *held = Some(summary);
         }
+    }
+
+    /// What the last frame was drawn at, for diagnostics. `None` until one
+    /// has been, and again after [`SharedFrame::forget_surface`].
+    pub fn surface(&self) -> Option<Surface> {
+        *self.surface.lock().expect("shared frame poisoned")
+    }
+
+    /// Record what this frame is being drawn at.
+    ///
+    /// Overwritten every frame, unlike the adapter: a window is resized and
+    /// moved between displays, and the diagnostics must describe the one the
+    /// user is looking at now.
+    ///
+    /// **It also notes when the 3D view's size is not what it was**, which
+    /// includes the first frame and the first after a forgetting. Compared
+    /// here and not by the application, because this is the only place both
+    /// the old size and the new one are ever on hand.
+    pub(crate) fn set_surface(&self, surface: Surface) {
+        let mut held = self.surface.lock().expect("shared frame poisoned");
+        if held.is_none_or(|previous| previous.viewport != surface.viewport) {
+            *self.viewport_change.lock().expect("shared frame poisoned") = Some(surface.viewport);
+        }
+        *held = Some(surface);
+    }
+
+    /// Declare the published surface out of date, until the next frame
+    /// replaces it.
+    ///
+    /// For the moment the interface scale changes. The factor on hand was
+    /// measured with the old scale, and the diagnostics recover the system's
+    /// own factor by dividing it by the CURRENT one -- so for the one frame
+    /// before `prepare` runs again they would report a system scale that
+    /// never existed. "Not known yet" is true, and that is not.
+    ///
+    /// Only the surface is cleared. A change still waiting to be taken stays,
+    /// and the next publication counts as a change whatever its size, because
+    /// there is nothing left to compare it with.
+    pub fn forget_surface(&self) {
+        *self.surface.lock().expect("shared frame poisoned") = None;
+    }
+
+    /// The 3D view's new size, if it has changed since this was last asked.
+    ///
+    /// A take, so each change is acted on once. See the field for why the
+    /// application is told about changes and is not given the value.
+    pub fn take_viewport_change(&self) -> Option<glam::Vec2> {
+        self.viewport_change.lock().expect("shared frame poisoned").take()
     }
 
     /// Ask the renderer to empty the pool before the next batch of uploads.
@@ -708,10 +804,12 @@ const RADIUS_STEP: f32 = 1.15;
 /// panel are about to claim.
 pub(crate) fn shortcut(character: &str, command: bool, shift: bool, alt: bool) -> Option<Message> {
     if command || alt {
-        // The only chorded shortcuts. Anything else with control or alt held
-        // belongs to the toolkit, to the window manager, or to a shortcut this
-        // application has not defined yet -- and must not fall through to the
-        // bare-key table below.
+        // The only chorded shortcuts: the body list's comma and `g`, undo and
+        // redo on `z`, and the interface scale on `+`, `=`, `-` and `0`.
+        // Anything else with control or alt held belongs to the toolkit, to
+        // the window manager, or to a shortcut this application has not
+        // defined yet -- and must not fall through to the bare-key table
+        // below.
         if command && character == "," {
             // Photoshop's own pair, one level up: ctrl+comma hides the layer
             // you are on, and the alt form is the "show me everything again"
@@ -732,6 +830,31 @@ pub(crate) fn shortcut(character: &str, command: bool, shift: bool, alt: bool) -
             // ctrl+shift+G spell nothing at all, which is the bug this reads
             // as a typo.
             return Some(if shift { Message::BodyUngrouped } else { Message::BodyGrouped });
+        }
+        if command && !alt {
+            // The interface scale, on the chords every browser and editor
+            // already uses for it.
+            //
+            // **Shift is ignored**, because whether `+` needs it is the
+            // layout's business and not the user's intent: on a US keyboard
+            // `+` is shift and `=`, which is why `=` is accepted as "larger"
+            // too, and on a Nordic one `+` is a key of its own. Reading shift
+            // here would make one of those two people hold a different chord
+            // from the one printed on the screen.
+            //
+            // **Alt must be up**, and not only to leave `ctrl+alt` free. On
+            // Windows AltGr IS control and alt together, so on any layout that
+            // types a character with AltGr and one of these keys, claiming the
+            // chord would turn typing into resizing the interface.
+            let step = match character {
+                "+" | "=" => Some(crate::interface::ScaleStep::Larger),
+                "-" => Some(crate::interface::ScaleStep::Smaller),
+                "0" => Some(crate::interface::ScaleStep::Reset),
+                _ => None,
+            };
+            if let Some(step) = step {
+                return Some(Message::InterfaceScaleStepped(step));
+            }
         }
         let undo_chord = command && !alt && character.eq_ignore_ascii_case("z");
         return undo_chord.then_some(if shift { Message::Redo } else { Message::Undo });
@@ -1029,6 +1152,14 @@ impl shader::Primitive for SculptPrimitive {
         // whole window rather than just this widget.
         let size = viewport.physical_size();
         pipeline.renderer.resize(device, size.width, size.height);
+        // Published from here because nothing else is ever told: see
+        // [`Surface`]. The factor is iced's own, the one this frame's layout
+        // and this frame's pointer positions were both divided by.
+        shared.set_surface(Surface {
+            window: (size.width, size.height),
+            factor: viewport.scale_factor(),
+            viewport: glam::Vec2::new(bounds.width, bounds.height),
+        });
 
         let camera = *shared.camera.lock().expect("shared frame poisoned");
         let mask = *shared.mask.lock().expect("shared frame poisoned");
@@ -1389,6 +1520,60 @@ mod tests {
 
         let recycled = shared.take_mesh();
         assert_eq!(recycled.vertices.capacity(), capacity, "the buffer was not reused");
+    }
+
+    /// The three rules the application's gizmo and the diagnostics rest on.
+    ///
+    /// * A change of the 3D view's size is reported ONCE. Reported every
+    ///   frame, it would overwrite a size a pointer event brought more
+    ///   recently with the size of an older frame.
+    /// * A frame at the same size reports nothing, whatever else about the
+    ///   window moved, so a still window costs the application nothing.
+    /// * After a forgetting the surface is unknown and the next publication
+    ///   is a change even at the SAME size. That is what makes the
+    ///   application look again after the interface scale changed.
+    #[test]
+    fn a_published_surface_reports_a_viewport_change_once_and_again_after_being_forgotten() {
+        let shared = SharedFrame::new();
+        assert_eq!(shared.surface(), None, "a surface was known before any frame");
+        assert_eq!(shared.take_viewport_change(), None, "a change was reported before any frame");
+
+        let first =
+            Surface { window: (1536, 1152), factor: 1.5, viewport: glam::Vec2::new(642.0, 682.0) };
+        shared.set_surface(first);
+        assert_eq!(shared.surface(), Some(first));
+        assert_eq!(
+            shared.take_viewport_change(),
+            Some(glam::Vec2::new(642.0, 682.0)),
+            "the first frame's size was not reported"
+        );
+        assert_eq!(shared.take_viewport_change(), None, "one change was reported twice");
+
+        // The window moved to another display: a new size and factor, and the
+        // same room for the 3D view.
+        let moved = Surface { window: (2048, 1536), factor: 2.0, ..first };
+        shared.set_surface(moved);
+        assert_eq!(shared.surface(), Some(moved), "the surface was not overwritten");
+        assert_eq!(
+            shared.take_viewport_change(),
+            None,
+            "a frame at the same viewport size was reported as a change"
+        );
+
+        let smaller = Surface { viewport: glam::Vec2::new(437.0, 426.0), ..moved };
+        shared.set_surface(smaller);
+        assert_eq!(shared.take_viewport_change(), Some(glam::Vec2::new(437.0, 426.0)));
+
+        shared.forget_surface();
+        assert_eq!(shared.surface(), None, "a forgotten surface was still reported");
+        assert_eq!(shared.take_viewport_change(), None, "forgetting was itself reported");
+        shared.set_surface(smaller);
+        assert_eq!(
+            shared.take_viewport_change(),
+            Some(glam::Vec2::new(437.0, 426.0)),
+            "the first frame after a forgetting was not reported, though nothing was known"
+        );
+        assert_eq!(shared.surface(), Some(smaller));
     }
 }
 
@@ -2078,8 +2263,10 @@ mod shortcut_tests {
     fn keys_that_mean_nothing_are_left_for_the_toolkit() {
         assert!(press("q").is_none());
         assert!(press("").is_none());
-        // Every other control chord belongs to the toolkit or the window
-        // manager, so claiming it here would steal it.
+        // Every control chord but the few this application defines -- the
+        // comma, `g`, `z` and the interface scale's `+`, `=`, `-` and `0` --
+        // belongs to the toolkit or the window manager, so claiming it here
+        // would steal it.
         assert!(control("s").is_none());
         assert!(control("x").is_none(), "ctrl x is not a mirror toggle");
         assert!(control("1").is_none());
@@ -2121,5 +2308,54 @@ mod shortcut_tests {
         // second spelling of either.
         assert!(press("g").is_none(), "bare g was claimed");
         assert!(shortcut("g", true, false, true).is_none(), "ctrl alt g is not group");
+    }
+
+    /// The four characters, each with and without shift, because which of
+    /// them needs shift is the keyboard's business: `+` is shift and `=` on a
+    /// US layout and a key of its own on a Nordic one.
+    #[test]
+    fn control_plus_equals_minus_and_zero_step_the_interface_scale() {
+        use crate::interface::ScaleStep;
+        for (character, step) in [
+            ("+", ScaleStep::Larger),
+            ("=", ScaleStep::Larger),
+            ("-", ScaleStep::Smaller),
+            ("0", ScaleStep::Reset),
+        ] {
+            for shift in [false, true] {
+                let decoded = shortcut(character, true, shift, false);
+                assert!(
+                    matches!(decoded, Some(Message::InterfaceScaleStepped(got)) if got == step),
+                    "ctrl {character} with shift {shift} decoded to {decoded:?}, not {step:?}"
+                );
+            }
+        }
+    }
+
+    /// Bare, the same four keys stay free: a sculptor's hand rests on the
+    /// keyboard, and a stray `-` must not resize the interface. With AltGr --
+    /// which Windows reports as control and alt together -- they are somebody
+    /// typing.
+    #[test]
+    fn the_bare_keys_and_the_altgr_chord_do_not_step_it() {
+        for character in ["+", "=", "-", "0"] {
+            assert!(press(character).is_none(), "bare {character} was claimed");
+            assert!(
+                shortcut(character, false, true, false).is_none(),
+                "shift {character} was claimed"
+            );
+            assert!(
+                shortcut(character, true, false, true).is_none(),
+                "ctrl alt {character} stepped the scale, which is AltGr on Windows"
+            );
+            assert!(
+                shortcut(character, false, false, true).is_none(),
+                "alt {character} was claimed"
+            );
+        }
+
+        // The control, without which every assertion above passes on a
+        // function that always returns None.
+        assert!(control("-").is_some());
     }
 }
