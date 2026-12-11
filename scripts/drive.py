@@ -201,17 +201,38 @@ def activate():
     is focused, so a failed activation types into the user's terminal instead --
     which is how a screenshot once showed a brush changed and a mirror plane on
     that no code had touched.
+
+    **The request's own answer is kept, and a request that failed is not
+    reported as a refusal.** The script prints `ok` when it has found the
+    window and asked for it, and that answer used to be thrown away. For as
+    long as it was, the script below was one KWin would not run at all: the
+    line that closes the `if` is a plain string, and it closed it with the
+    doubled brace that only an f-string turns back into one. That left three
+    closing braces for two opening ones, KWin answered every run with
+    "Expected token `;'" in the journal (92 of them in one boot on
+    2026-12-11), nothing was ever raised, and the focus check passed only when
+    the window happened to have focus already. With any other window in front
+    it said "refusing to drive", on a desktop nobody was touching. A refusal
+    tells whoever is driving that the desktop's owner took focus back and that
+    they must stop; a script that could not be run tells them to look at the
+    script. The two must not read alike, so there are two messages.
+
+    KWin's complaint is its own answer here and needs no second look in the
+    journal: it names the file it could not read, and `kwin_ask` puts the
+    marker in that name.
     """
-    active = ""
+    active = raised = ""
     # Asked up to three times: raising a window is a request to the compositor
     # and it loses to a window that is still mapping, or to one that takes focus
     # back. One attempt reads as "the application is not there".
     for _ in range(3):
-        kwin_ask(
+        # Braces: only the third line is an f-string, so only there is `{{` one
+        # brace. Everywhere else a brace is written once.
+        raised = kwin_ask(
             'for (const w of workspace.windowList()) {'
-            f'  const k = (w.resourceClass || "").toString().toLowerCase();'
+            '  const k = (w.resourceClass || "").toString().toLowerCase();'
             f'  if (k.includes("{WINDOW_CLASS}")) {{ workspace.activeWindow = w;'
-            '    print(MARKER + " ok"); break; }}'
+            '    print(MARKER + " ok"); break; }'
             '}'
         )
         time.sleep(0.8)
@@ -219,9 +240,17 @@ def activate():
                           'print(MARKER + " " + (a ? a.resourceClass : "none"));')
         if WINDOW_CLASS in active.lower():
             return
+    if raised == "ok":
+        raise SystemExit(
+            f"refusing to drive: '{active}' has focus, not {WINDOW_CLASS}. "
+            "Every keystroke would land in it."
+        )
     raise SystemExit(
-        f"refusing to drive: '{active}' has focus, not {WINDOW_CLASS}. "
-        "Every keystroke would land in it."
+        f"not driving: '{active}' has focus, not {WINDOW_CLASS}, and KWin did not say "
+        f"it had raised {WINDOW_CLASS}. It answered {raised!r}, where a window it "
+        "found and asked for answers 'ok'. Nothing means no window of that class, or "
+        "an answer that had not reached the journal; an error means the request "
+        "itself could not be run. Neither says that somebody took the desktop back."
     )
 
 

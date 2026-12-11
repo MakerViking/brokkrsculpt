@@ -137,6 +137,10 @@ and confirm the ring is where you aimed.
 forward, because the alternative is typing into the user's terminal — that is
 how a capture once showed a brush changed and a mirror plane on that no code
 had touched. If it refuses, something took focus back; do not work around it.
+`not driving` is a different message and a different fact: KWin never said it
+had raised the window, so either no window of that class is open or the
+request itself could not be run. It quotes what KWin answered. That is a
+reason to look at the request and says nothing about who is at the desk.
 
 **Absolute, never relative.** libinput accelerates relative motion, so a delta
 of 500 does not travel 500 pixels. The device is absolute over the logical
