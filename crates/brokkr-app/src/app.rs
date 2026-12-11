@@ -9018,12 +9018,22 @@ impl Brokkr {
     /// # But never under a modal card
     ///
     /// `on_pointer` returns early while a card is up, so a release that
-    /// arrives then never ends the gesture it belongs to: a `drag` or a
-    /// `sizing` still recorded as live under a card is stale by construction.
+    /// arrives then never ends the gesture it belongs to, and a `drag` or a
+    /// `sizing` recorded as live under a card cannot be trusted to be.
     /// Refusing on it would lock the scale for as long as the card is up, and
     /// the cards are exactly where the scale chords have to work -- the
     /// welcome screen a first run opens on, and the bug report that Escape
     /// does not close.
+    ///
+    /// Accepted, then, but not left as it was. The gesture is not always
+    /// stale: the button may still be down, and a card that the keyboard
+    /// dismisses hands the pointer back to it. Escape cancels the unsaved-work
+    /// prompt without touching `drag`, so a lasso begun before the window was
+    /// asked to close went on after the prompt had gone, with half its points
+    /// in the old scale's pixels and half in the new, and the release cut a
+    /// region nobody drew. A gizmo handle held the same way moved its body by
+    /// the difference between the two scales. So an accepted change ends such
+    /// a gesture the way Escape does. See the list below.
     ///
     /// # What an accepted change forgets
     ///
@@ -9037,9 +9047,20 @@ impl Brokkr {
     /// * `menu` and `cube_menu`, which are anchored at a pixel. Left up, each
     ///   would jump away from the press that opened it;
     /// * `cube_hover`, which lights the part of the cube that was under the
-    ///   old cursor;
-    /// * `sizing`, which can only still be set here under a card, where it is
-    ///   stale. Clearing it is all that `SizingEnded` does;
+    ///   old cursor, and the gizmo's `hovered`, which lights a handle for the
+    ///   same reason. Each is redrawn without it: nothing sends a pointer
+    ///   event when only the layout moved, so a highlight left on would stay
+    ///   on beside the pointer until the mouse was next touched;
+    /// * `sizing`, which can only still be set here under a card. Clearing it
+    ///   is all that `SizingEnded` does;
+    /// * a `drag` that measures against pixels it stored, which again can only
+    ///   be set here under a card. There are two: a gizmo handle, measured
+    ///   from `Drag::origin`, and a cut, which is `cut_path` whole. Each is
+    ///   thrown away as Escape throws it away, a live placement put back to
+    ///   what it was at the press. The other kinds are left alone because
+    ///   they hold nothing to go stale: a stroke keeps its place in world
+    ///   units, and an orbit or a pan moves by the difference from `cursor`,
+    ///   which is forgotten above;
     /// * the surface the last frame published, whose factor was measured with
     ///   the old scale. See [`SharedFrame::forget_surface`]. Forgetting it also
     ///   makes the next frame report the viewport's size as a change, which is
@@ -9087,6 +9108,23 @@ impl Brokkr {
             self.refresh_cube();
         }
         self.sizing = None;
+        if self
+            .drag
+            .is_some_and(|drag| matches!(drag.kind, DragKind::Transforming(_) | DragKind::Cutting))
+        {
+            if let Some(live) = &mut self.gizmo
+                && live.grabbed.is_some()
+            {
+                live.placement = live.pinned;
+                live.grabbed = None;
+            }
+            self.cut_path.clear();
+            self.drag = None;
+        }
+        if let Some(live) = &mut self.gizmo {
+            live.hovered = None;
+            self.refresh_gizmo();
+        }
         self.shared.forget_surface();
         self.refresh_overlay();
         let saved = crate::interface::save(next);
@@ -12852,6 +12890,12 @@ mod tests {
     /// The control is the reset at the default that opens the test: it is the
     /// same message through the same handler, changes nothing, and so must
     /// forget nothing.
+    ///
+    /// **The cube is asked what it draws, and not only what is remembered.**
+    /// Which part is lit is a field, and the lit part on screen is a batch
+    /// built from that field and handed to the renderer. Clearing the one
+    /// without rebuilding the other left the face lit until the camera next
+    /// moved, and an assertion on the field could not tell.
     #[test]
     fn a_scale_change_forgets_positions_measured_at_the_old_scale_and_leaves_the_help_menu_open() {
         use crate::interface::ScaleStep;
@@ -12907,10 +12951,20 @@ mod tests {
         assert_eq!(app.top_menu, Some(TopMenu::Help), "the menu holding the buttons was closed");
 
         let app = &mut at_the_cube;
+        let drawn = |app: &Brokkr| {
+            let cube = app.shared.cube_snapshot();
+            (cube.lines, cube.surfaces)
+        };
+        let unlit = drawn(app);
+        assert!(!unlit.0.is_empty() || !unlit.1.is_empty(), "no cube is drawn to compare");
         let (origin, size) = crate::navcube::corner_rect(Vec2::new(SIZE.x, SIZE.y));
         let middle = origin + size * 0.5;
         let over_the_cube = Vector::new(middle.x, middle.y);
         app.on_pointer(PointerEvent::Moved { position: over_the_cube, size: SIZE });
+        assert!(
+            drawn(app) != unlit,
+            "the part under the pointer is drawn no differently, so nothing below can fail"
+        );
         app.on_pointer(PointerEvent::Pressed {
             button: PointerButton::Right,
             position: over_the_cube,
@@ -12921,8 +12975,80 @@ mod tests {
         assert!(app.cube_menu.is_some(), "the fixture did not open the cube's menu");
 
         update(app, Message::InterfaceScaleStepped(ScaleStep::Larger));
-        assert!(app.cube_hover.is_none(), "a cube face stayed lit under a pointer that moved");
+        assert!(app.cube_hover.is_none(), "the cube remembers a part the pointer has left");
+        assert!(
+            drawn(app) == unlit,
+            "a cube face is still drawn lit under a pointer that is no longer over it"
+        );
         assert!(app.cube_menu.is_none(), "the cube's menu stayed up at a pixel that has moved");
+    }
+
+    /// **A change accepted under a card ends a cut that was being drawn.**
+    ///
+    /// A card does not always mean the gesture under it is over. The window
+    /// manager's close shortcut raises the unsaved-work prompt with the mouse
+    /// button still down, Escape cancels that prompt without touching the
+    /// drag, and the lasso carries on. A change of scale in between is
+    /// accepted, because a card is up -- and the path then held points in the
+    /// old scale's pixels with new ones arriving after them, and the release
+    /// cut along a line nobody drew.
+    ///
+    /// The control is the same sequence without the change: the path comes
+    /// back whole and the release cuts. So what the step throws away was a
+    /// gesture that would have gone on, and not one that was dead already.
+    #[test]
+    fn a_scale_change_under_a_card_ends_a_cut_drawn_in_the_old_scale() {
+        use crate::interface::ScaleStep;
+
+        fn half_a_cut_under_the_prompt() -> Brokkr {
+            let mut app = app_with_unsaved_work();
+            update(&mut app, Message::ToolChanged(Tool::Cut));
+            press(&mut app, Vector::new(80.0, 300.0));
+            app.on_pointer(PointerEvent::Moved { position: Vector::new(400.0, 270.0), size: SIZE });
+            update(&mut app, Message::CloseRequested(iced::window::Id::unique()));
+            assert!(app.confirm.is_some(), "the fixture raised no prompt");
+            assert!(
+                matches!(app.drag.map(|drag| drag.kind), Some(DragKind::Cutting)),
+                "the prompt ended the cut, so there is nothing under it to test"
+            );
+            assert_eq!(app.cut_path.len(), 2, "the fixture drew no path");
+            app
+        }
+        let bricks = |app: &Brokkr| app.doc.active_volume().brick_coords().count();
+
+        let mut resumed = half_a_cut_under_the_prompt();
+        let before = bricks(&resumed);
+        update(&mut resumed, Message::MenuClosed);
+        assert!(resumed.confirm.is_none(), "escape did not cancel the prompt");
+        resumed.on_pointer(PointerEvent::Moved { position: Vector::new(700.0, 240.0), size: SIZE });
+        release(&mut resumed);
+        assert_ne!(
+            bricks(&resumed),
+            before,
+            "the control failed: a cut carried on after the prompt removed nothing ({})",
+            resumed.status
+        );
+
+        let mut app = half_a_cut_under_the_prompt();
+        let before = bricks(&app);
+        let entries = app.history.stats().undo_entries;
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert_eq!(app.scale_factor(), 1.25, "the step was refused under the card");
+        assert!(app.drag.is_none(), "a cut measured in the old scale's pixels is still held");
+        assert!(app.cut_path.is_empty(), "its path is still there for the next cut to start from");
+        assert_eq!(app.tool, Tool::Cut, "ending the gesture disarmed the tool as well");
+
+        // The button is still down when the prompt goes, and what arrives
+        // next is in the new scale's pixels: the same place on the screen,
+        // four fifths of the number.
+        update(&mut app, Message::MenuClosed);
+        app.on_pointer(PointerEvent::Moved {
+            position: Vector::new(560.0, 192.0),
+            size: Vector::new(640.0, 480.0),
+        });
+        release(&mut app);
+        assert_eq!(bricks(&app), before, "a cut was made from a path drawn in two scales");
+        assert_eq!(app.history.stats().undo_entries, entries, "and it left an undo step");
     }
 
     /// The whole display line, in each state it can be in, read out of the
@@ -25278,6 +25404,154 @@ mod gizmo_tests {
             (at_half_height / at_full_height - 2.0).abs() < 0.01,
             "the pointer brought half the height and the gizmo did not follow: \
              {at_full_height} became {at_half_height}"
+        );
+    }
+
+    /// **A handle the pointer was resting on is put out by a change of
+    /// scale**, as the cube's lit face is and for the same reason.
+    ///
+    /// The layout moves and the pointer does not, so the handle is no longer
+    /// under it -- and nothing says so, because a change of layout sends no
+    /// pointer event. The frame that follows rebuilds the gizmo at its new
+    /// size with whatever is recorded as hovered, so a handle left recorded
+    /// was drawn lit beside the pointer until the mouse was next touched.
+    ///
+    /// Asked of what is drawn, against the gizmo as it was published before
+    /// the pointer arrived. The control is a reset at the default, which is
+    /// the same message and changes nothing.
+    #[test]
+    fn a_scale_change_puts_out_the_handle_the_pointer_was_resting_on() {
+        use crate::interface::ScaleStep;
+        let drawn = |app: &Brokkr| {
+            let gizmo = app.shared.gizmo_snapshot();
+            (gizmo.lines, gizmo.surfaces)
+        };
+
+        let mut app = app();
+        arm(&mut app);
+        let unlit = drawn(&app);
+        let (grip, _) = x_shaft_grip(&app);
+        moved(&mut app, grip);
+        let on_the_x_arrow = Some(gizmo::Handle::Axis(0));
+        assert_eq!(app.gizmo.expect("armed").hovered, on_the_x_arrow, "the fixture lit no handle");
+        let lit = drawn(&app);
+        assert!(lit != unlit, "a lit handle is drawn no differently, so nothing below can fail");
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Reset));
+        assert_eq!(
+            app.gizmo.expect("armed").hovered,
+            on_the_x_arrow,
+            "a reset that changed nothing put the handle out anyway"
+        );
+        assert!(drawn(&app) == lit);
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert_eq!(app.scale_factor(), 1.25, "the step was refused, proving nothing");
+        assert_eq!(
+            app.gizmo.expect("still armed").hovered,
+            None,
+            "the gizmo remembers a handle the pointer has left"
+        );
+        assert!(drawn(&app) == unlit, "the handle is still drawn lit");
+    }
+
+    /// **A handle held when a card went up is let go by a change of scale.**
+    ///
+    /// The second gesture that measures against a pixel it stored: a handle
+    /// drag is absolute from where the button went down. Closing the window
+    /// with unsaved work raises the prompt over a held button, Escape cancels
+    /// the prompt and leaves the drag, and the next motion is measured from
+    /// the old scale's pixel to a new scale's one. The body jumped by the
+    /// difference and the release baked it.
+    ///
+    /// The control is the same sequence without the change of scale, in
+    /// which the drag does carry on and does move the body: what the step
+    /// ends is a live gesture.
+    #[test]
+    fn a_scale_change_under_a_card_ends_a_handle_drag_measured_in_the_old_scale() {
+        use crate::interface::ScaleStep;
+
+        /// A handle pressed and held, and then the prompt raised over it.
+        /// Returns where the press was and which way the shaft runs.
+        fn a_handle_held_under_the_prompt() -> (Brokkr, Vec2, Vec2) {
+            let mut app = app();
+            arm(&mut app);
+            // Something to lose, or closing the window would not ask.
+            drag_the_x_arrow(&mut app, 60.0);
+            let (grip, along) = x_shaft_grip(&app);
+            moved(&mut app, grip);
+            app.on_pointer(PointerEvent::Pressed {
+                button: PointerButton::Left,
+                position: Vector::new(grip.x, grip.y),
+                size: SIZE,
+            });
+            update(&mut app, Message::CloseRequested(iced::window::Id::unique()));
+            assert!(app.confirm.is_some(), "the fixture raised no prompt: {}", app.status);
+            assert!(
+                matches!(app.drag.map(|drag| drag.kind), Some(DragKind::Transforming(_))),
+                "the prompt ended the drag, so there is nothing under it to test"
+            );
+            (app, grip, along)
+        }
+
+        let (mut resumed, grip, along) = a_handle_held_under_the_prompt();
+        let before = field(&resumed);
+        update(&mut resumed, Message::MenuClosed);
+        assert!(resumed.confirm.is_none(), "escape did not cancel the prompt");
+        moved(&mut resumed, grip + along * 80.0);
+        resumed.on_pointer(PointerEvent::Released { button: PointerButton::Left });
+        assert_ne!(
+            field(&resumed),
+            before,
+            "the control failed: a drag carried on after the prompt moved nothing"
+        );
+
+        let (mut app, grip, along) = a_handle_held_under_the_prompt();
+        let before = field(&app);
+        let entries = app.history.stats().undo_entries;
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        assert_eq!(app.scale_factor(), 1.25, "the step was refused under the card");
+        assert!(app.drag.is_none(), "a handle drag measured from an old pixel is still held");
+
+        // The button is still down when the prompt goes. The same motion as
+        // the control's, as the larger layout reports it.
+        update(&mut app, Message::MenuClosed);
+        let at = (grip + along * 80.0) / 1.25;
+        app.on_pointer(PointerEvent::Moved {
+            position: Vector::new(at.x, at.y),
+            size: Vector::new(SIZE.x / 1.25, SIZE.y / 1.25),
+        });
+        app.on_pointer(PointerEvent::Released { button: PointerButton::Left });
+        assert!(field(&app) == before, "a drag measured across two scales moved the body");
+        assert_eq!(app.history.stats().undo_entries, entries, "and it left an undo step");
+
+        // And a handle still GRABBED under a card, with a placement half
+        // made. Every card today is raised by a message that closes the
+        // session first, so the field is set by hand to stand for one that
+        // did not: a drag ended with its handle left grabbed is a gizmo that
+        // stays lit and floats away from its body.
+        let mut app = self::app();
+        arm(&mut app);
+        let (grip, along) = x_shaft_grip(&app);
+        moved(&mut app, grip);
+        app.on_pointer(PointerEvent::Pressed {
+            button: PointerButton::Left,
+            position: Vector::new(grip.x, grip.y),
+            size: SIZE,
+        });
+        moved(&mut app, grip + along * 80.0);
+        let held = app.gizmo.expect("armed");
+        assert!(held.grabbed.is_some(), "the fixture grabbed no handle");
+        assert_ne!(held.placement, held.pinned, "the fixture moved nothing");
+        app.welcome = true;
+
+        update(&mut app, Message::InterfaceScaleStepped(ScaleStep::Larger));
+        let let_go = app.gizmo.expect("still armed");
+        assert!(app.drag.is_none(), "the drag is still held");
+        assert_eq!(let_go.grabbed, None, "the handle is still grabbed with no drag to release it");
+        assert_eq!(
+            let_go.placement, held.pinned,
+            "the placement half made was kept, and not put back to where the press found it"
         );
     }
 }

@@ -303,6 +303,14 @@ impl SharedFrame {
         self.gizmo.lock().expect("shared frame poisoned").clone()
     }
 
+    /// And for the navigation cube, whose lit part exists nowhere else: the
+    /// application keeps which part the pointer is over, and what is drawn for
+    /// it is only ever in this batch.
+    #[cfg(test)]
+    pub fn cube_snapshot(&self) -> OverlayBatch {
+        self.cube.lock().expect("shared frame poisoned").clone()
+    }
+
     /// The GPU iced chose, for diagnostics. "unknown" until the first frame.
     pub fn adapter_summary(&self) -> String {
         self.adapter
