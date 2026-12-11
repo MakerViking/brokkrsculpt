@@ -19,9 +19,18 @@ so a coordinate here is a coordinate on screen.
 desktop is two outputs at an offset, so a desktop coordinate written down today
 aims at nothing tomorrow. The window's position comes from KWin at run time and
 local coordinates are converted against it. Local (0, 0) is the top-left of the
-window, in the same logical pixels the application lays out in -- so a position
-read off a `shot.sh` capture converts by dividing by the capture's scale
-(1.5 on this desktop: a 1024x768 window captures at 1536x1152).
+window, and the unit is the compositor's logical pixel, so a position read off
+a `shot.sh` capture converts by dividing by the capture's scale (1.5 on this
+desktop: a 1024x768 window captures at 1536x1152).
+
+That unit is the application's layout pixel only at an interface scale of 100%.
+Above it the application lays out in larger pixels, and a layout position
+(x, y) is on screen at (x * scale, y * scale). `scale 1.5` at the top of a
+script says the interface is at 150%: every coordinate after it is a layout
+pixel, and the multiplication is done here. A position read off a capture is
+already an on-screen one, so under a `scale` line it divides by the capture's
+scale and then by the interface scale as well. The driver cannot ask the
+application what its scale is, so a script that changes it says `scale` again.
 
 This device deliberately does NOT advertise `ABS_PRESSURE` or `BTN_TOOL_PEN`
 (how the application recognises a tablet) nor all six of `REL_X`..`REL_RZ` (how
@@ -40,9 +49,12 @@ Commands, all coordinates window-local:
     drag X1 Y1 X2 Y2 [steps]    mdrag X1 Y1 X2 Y2 [steps]   # middle: orbits
     key NAME                    keydown NAME / keyup NAME
     scroll N                    sleep MS
+    scale F                     # the interface scale: 1.5 for 150%
 
 `#` starts a comment. Key names are in KEYS below; `ctrl+z` is
-`keydown ctrl`, `key z`, `keyup ctrl`.
+`keydown ctrl`, `key z`, `keyup ctrl`. The interface scale chords are spelt the
+same way, with `key +`, `key -` or `key 0` in the middle, and the note above
+KEYS says why `+` and `-` are only right for this desktop's keyboard layout.
 """
 import fcntl
 import os
@@ -67,8 +79,21 @@ SYN_REPORT = 0
 ABS_X, ABS_Y = 0, 1
 REL_WHEEL = 8
 BTN = {"left": 0x110, "right": 0x111, "middle": 0x112}
+# A code is a key POSITION, as the kernel numbers it. The character it types is
+# the compositor's keyboard layout's decision and not this table's. Letters and
+# digits sit in the same places on this desktop's Norwegian layout as on a US
+# one; punctuation does not, and `+` and `-` are named for what their keys type
+# HERE (`/usr/share/X11/xkb/symbols/no`: <AE11>, code 12, is plus and <AB10>,
+# code 53, is minus). A US chart has `-` on 12, `=` on 13 and `/` on 53, so a
+# ctrl `-` written from one arrives in the application as ctrl `+` and makes the
+# interface larger. On another layout, change these two. `=` has no key of its
+# own here (it is shift `0`), which is why it has no entry.
+#
+# `[` and `]` are the exception, and are not to be trusted on this desktop: 26
+# and 27 are where a US keyboard has them, and here those keys type `å` and `¨`.
 KEYS = {
     "esc": 1, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9,
+    "9": 10, "0": 11, "+": 12, "-": 53,
     "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "[": 26, "]": 27,
     "s": 31, "f": 33, "h": 35, "z": 44, "x": 45, "c": 46, "v": 47, "m": 50,
     "ctrl": 29, "shift": 42, "alt": 56, "space": 57, "tab": 15, "enter": 28,
@@ -203,6 +228,10 @@ def activate():
 class Device:
     def __init__(self, origin):
         self.ox, self.oy = origin
+        # The application's interface scale as a factor, which only a script's
+        # `scale` line can know. At 1.0 a coordinate is a compositor pixel, as
+        # it was before the application could be scaled at all.
+        self.scale = 1.0
         self.width, self.height = desktop_union()
         self.fd = os.open(UINPUT, os.O_WRONLY | os.O_NONBLOCK)
         for ev in (EV_KEY, EV_ABS, EV_REL, EV_SYN):
@@ -230,8 +259,11 @@ class Device:
         self._emit(EV_SYN, SYN_REPORT, 0)
 
     def move(self, lx, ly):
-        x = max(0, min(self.width - 1, int(round(self.ox + lx))))
-        y = max(0, min(self.height - 1, int(round(self.oy + ly))))
+        # Only the local part is multiplied. The application's layout starts at
+        # the window's own corner, and that corner is a desktop position KWin
+        # reported in compositor pixels, which no interface scale moves.
+        x = max(0, min(self.width - 1, int(round(self.ox + lx * self.scale))))
+        y = max(0, min(self.height - 1, int(round(self.oy + ly * self.scale))))
         self._emit(EV_ABS, ABS_X, x)
         self._emit(EV_ABS, ABS_Y, y)
         self._syn()
@@ -312,6 +344,18 @@ def run(path):
                 dev.scroll(int(args[0]))
             elif cmd == "sleep":
                 time.sleep(float(args[0]) / 1000.0)
+            elif cmd == "scale":
+                # A factor, 1.5 where the application's readout says 150%.
+                # Anything that cannot be one is refused: a percent taken as a
+                # factor sends every position past the far corner of the
+                # desktop, where `move` clamps it, and the click that follows
+                # lands in whatever window happens to be there.
+                factor = float(args[0])
+                if not 0.0 < factor < 10.0:
+                    raise SystemExit(
+                        f"scale takes a factor, 1.5 for 150%, not {args[0]!r}"
+                    )
+                dev.scale = factor
             else:
                 raise SystemExit(f"unknown command: {cmd}")
             print(f"ok: {line}", flush=True)
