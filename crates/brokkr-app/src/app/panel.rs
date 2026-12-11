@@ -4198,18 +4198,25 @@ mod tests {
     /// iced's software renderer, asked for by name so that the GPU one is
     /// never tried (`iced_renderer-0.14.0/src/fallback.rs:685-699`,
     /// `iced_wgpu-0.14.0/src/lib.rs:918-920`). Text is measured by code the
-    /// two renderers share, so a layout made with this one is the layout the
-    /// window gets, and it needs neither a display nor a GPU from the machine
-    /// the suite runs on.
+    /// two renderers share, and in the font the window asks for: `main` hands
+    /// iced `theme::FONT` as its default, and so does this. With the
+    /// toolkit's own default instead, the two resolved to different faces on
+    /// a machine that has no Inter -- Open Sans here and the first fallback
+    /// in the window -- and every wrap in these tests was measured in a face
+    /// the application never draws with. It needs neither a display nor a
+    /// GPU from the machine the suite runs on.
     ///
     /// **Nothing here ever draws.** These tests say where things are and what
     /// a press reaches. They say nothing about how anything looks, and a
-    /// layout is only as wide as the fonts on the machine that made it --
-    /// which is why every number asserted below comes from a token or a fixed
-    /// size, and none from the width of a word.
+    /// layout is only as wide as the fonts on the machine that made it. So a
+    /// number asserted below comes from a token, a fixed size or the box the
+    /// layout itself gave a neighbour, and never from the width of a word or
+    /// from how many lines a label took: a machine with no text font at all
+    /// measures every glyph as a blank an em wide, and a label that is one
+    /// line everywhere else wraps to two there.
     fn renderer() -> iced::Renderer {
         pollster::block_on(<iced::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
+            theme::FONT,
             iced::Pixels(theme::TEXT_SIZE),
             Some("tiny-skia"),
         ))
@@ -4702,9 +4709,18 @@ mod tests {
         let (_, found) = laid_out(&mut view, SMALL);
         let label = found.text("Interface scale");
         assert_eq!((label.x, label.y), (154.0, 46.0), "the scale is not the Help menu's first row");
+        assert!(
+            has_a_whole_line(label, theme::TEXT_SIZE_SMALL),
+            "the label was squeezed: {label:?}"
+        );
         let smaller = found.text("A-");
         let larger = found.text("A+");
-        let row = 46.0 + line(theme::TEXT_SIZE_SMALL) + theme::S1 + 3.0;
+        // Directly under the label, wherever the label ends: the column's
+        // spacing, and the three pixels the button keeps above its glyph.
+        // The label's height is read and not assumed to be one line. With no
+        // text font on the machine it is two, and the buttons are then one
+        // line lower and exactly as right.
+        let row = label.y + label.height + theme::S1 + 3.0;
         assert_eq!((smaller.x, smaller.width), (154.0, 44.0));
         assert_eq!((larger.x, larger.width), (266.0, 44.0));
         assert!(close_to(smaller.y, row) && close_to(larger.y, row), "the buttons moved");
