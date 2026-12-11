@@ -8957,9 +8957,22 @@ impl Brokkr {
                 // bare-key table is written against unshifted keys, and a
                 // second route into it would give every shifted character a
                 // meaning nobody chose.
+                //
+                // **And for the scale chords only.** The whole shortcut table
+                // is asked, because that is where the chords are written
+                // down, but an answer that is any other message is dropped.
+                // Kept, it gave every command chord a second set of keys. On
+                // a German or Norwegian layout with NumLock on, the number
+                // pad's decimal key arrives as `Delete` with `,` beside it
+                // (`winit-0.30.13/src/platform_impl/linux/common/xkb/keymap.rs:536`,
+                // and `:540` for why the separator is left to its character),
+                // so ctrl and that key hid the active body -- a press that did
+                // nothing before there was a second spelling. On a Russian
+                // layout `,` is shift and `.`, and did the same.
                 let mut decoded = spelt(&key);
                 if decoded.is_none() && modifiers.command() {
-                    decoded = spelt(&modified_key);
+                    decoded = spelt(&modified_key)
+                        .filter(|message| matches!(message, Message::InterfaceScaleStepped(_)));
                 }
                 let Some(message) = decoded else {
                     return Task::none();
@@ -12519,13 +12532,17 @@ mod tests {
     /// * The number pad: its `0` arrives as `Insert`, a named key, with `0`
     ///   beside it.
     ///
-    /// And the two that pin what the second spelling must NOT do. German `=`
+    /// And the three that pin what the second spelling must NOT do. German `=`
     /// is shift and `0`, so that press arrives as `0` with `=` beside it and
-    /// has to stay a reset: the unshifted spelling wins. And a bare press is
+    /// has to stay a reset: the unshifted spelling wins. A bare press is
     /// never read twice, or shift and `&` on a French keyboard, which types
-    /// `1`, would select the first brush.
+    /// `1`, would select the first brush. And a second spelling that is some
+    /// other chord's character is not that chord: the number pad's decimal
+    /// key arrives as `Delete` with `,` beside it on a German layout, and
+    /// ctrl with it hid the active body.
     #[test]
     fn a_chord_spelt_only_with_shift_or_on_the_number_pad_still_steps_the_scale() {
+        let delete = || iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete);
         let character = |text: &str| iced::keyboard::Key::Character(text.into());
         let insert = || iced::keyboard::Key::Named(iced::keyboard::key::Named::Insert);
         let mut shifted_command = command();
@@ -12560,6 +12577,30 @@ mod tests {
         );
         key(&mut app, "1", bare());
         assert_eq!(app.brush.kind, BrushKind::ALL[0], "an honest 1 no longer selects brush 1");
+
+        // The other chords, which the second spelling must not reach. A
+        // second body, because a lone one refuses to be hidden and the
+        // presses below would then prove nothing.
+        update(&mut app, Message::PrimitiveAdded(brokkr_core::PrimitiveKind::Cube));
+        let cube = app.doc.active();
+        let shown = |app: &Brokkr| app.doc.node(cube).expect("the cube is there").visible;
+        let mut command_and_alt = command();
+        command_and_alt.insert(iced::keyboard::Modifiers::ALT);
+
+        key_spelt(&mut app, delete(), ",", command());
+        assert!(shown(&app), "ctrl and the number pad's decimal key hid the active body");
+        // Russian: `,` is shift and `.`.
+        key_spelt(&mut app, character("."), ",", shifted_command);
+        assert!(shown(&app), "ctrl shift full stop hid the active body");
+
+        // The control for both, and for the one after it: the chord itself,
+        // spelt the one way it always was, does hide this body.
+        key(&mut app, ",", command());
+        assert!(!shown(&app), "an honest ctrl comma no longer hides the active body");
+        key_spelt(&mut app, delete(), ",", command_and_alt);
+        assert!(!shown(&app), "ctrl alt and the number pad's decimal key showed every body");
+        key(&mut app, ",", command_and_alt);
+        assert!(shown(&app), "an honest ctrl alt comma no longer shows every body");
     }
 
     /// **A scale that could not be saved goes on saying so**, for as long as
