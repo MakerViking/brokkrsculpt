@@ -38,14 +38,14 @@
 //! Steps, and not a continuous value, for two reasons. A control dragged to
 //! change the scale is rescaled under the pointer that is dragging it, so the
 //! value runs away. And every distinct factor rasterises its own set of glyphs
-//! into the atlas, which five values bound and a slider would not.
+//! into the atlas, which a short table bounds and a slider would not.
 //!
 //! **[`Scale`] can hold nothing but a member of that table**, and that is what
 //! makes a hand-edited file safe. iced divides the window by this number
 //! (`iced_graphics-0.14.0/src/viewport.rs:18-21`), so a zero, a negative or a
 //! NaN would lay the interface out in an infinite or undefined space with no
 //! control left on screen to undo it. Whatever the file says, what comes out
-//! of [`load`] is one of the five.
+//! of [`load`] is one of [`STEPS`].
 //!
 //! # The floor is the default
 //!
@@ -483,7 +483,7 @@ mod tests {
     /// the list because it is what somebody who thinks in factors will type.
     ///
     /// `1e40` is there because it failed. It is finite, so it is not garbage,
-    /// but from that far away all five steps are the same distance in floating
+    /// but from that far away every step is the same distance in floating
     /// point, and a nearest-step search that had not clamped first answered
     /// with the first step it looked at: the SMALLEST, for the largest number
     /// in the list.
@@ -610,7 +610,7 @@ mod tests {
         }
     }
 
-    /// **Whatever is on disk, what comes out is one of the five steps.**
+    /// **Whatever is on disk, what comes out is one of the steps.**
     ///
     /// This is the property the whole type exists for, asked of files damaged
     /// the ways files really are: a few flipped bits, a write cut short, a run
@@ -637,24 +637,36 @@ mod tests {
     /// * and those that still read as the 150 that was written, which is
     ///   damage landing in the header and being correctly ignored.
     ///
-    /// When this was written, of 900 mutants 258 reached the number parser
-    /// (176 of the flipped, 10 of the truncated, 72 of the replaced), 18 of
-    /// those with a damaged value, and 240 still read 150. The other 642 lost
-    /// the key or stopped being text. The floors are well under those figures:
-    /// a tripwire for a fuzz that has stopped reaching the parser, and not a
-    /// pin on one random number generator's stream.
+    /// As measured, of 900 mutants, each from a seed of its own, 239 reached
+    /// the number parser (184 of the flipped, 12 of the truncated, 43 of the
+    /// replaced), 23 of those with a damaged value, and 216 still read 150.
+    /// The other 661 lost the key or stopped being text. The floors are well
+    /// under those figures: a tripwire for a fuzz that has stopped reaching
+    /// the parser, and not a pin on one random number generator's stream.
+    ///
+    /// **The seeds are checked to be distinct, because once they were not.**
+    /// The low bit was ORed into each to keep it from being zero, which gave
+    /// every odd run the seed of the even run before it: 450 mutants made
+    /// twice, every count twice what it should have been, and a floor of six
+    /// damaged values that three files could meet.
     #[test]
     fn every_mangled_settings_file_still_yields_a_usable_scale() {
         let valid = render(Scale(150)).into_bytes();
         assert_eq!(parse_bytes(&valid), Scale(150), "the seed file itself does not read");
 
+        let mut seeds = std::collections::HashSet::new();
         let mut tried = 0usize;
         let mut reached = 0usize;
         let mut damaged_value = 0usize;
         let mut unchanged = 0usize;
         for strategy in 0..3u64 {
             for run in 0..300u64 {
-                let seed = strategy << 32 | run | 1;
+                // One more than the pair, so that no seed is zero -- a
+                // xorshift started at zero stays there -- and no two runs
+                // share one. The low bit used to be ORed in instead, which
+                // made every odd run a repeat of the even one before it.
+                let seed = (strategy << 32 | run) + 1;
+                assert!(seeds.insert(seed), "seed {seed} was used twice");
                 let mut noise = Noise(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 let mut bytes = valid.clone();
                 match strategy {
@@ -676,7 +688,9 @@ mod tests {
                     // looks like.
                     _ => {
                         let at = noise.below(bytes.len());
-                        let length = noise.below(8).min(bytes.len() - at);
+                        // At least one byte: a run of none replaces
+                        // nothing, and the file it leaves is not a mutant.
+                        let length = (1 + noise.below(7)).min(bytes.len() - at);
                         for slot in &mut bytes[at..at + length] {
                             *slot = noise.byte();
                         }
@@ -709,7 +723,7 @@ mod tests {
              this is measuring the text check and the key lookup and not the parser"
         );
         assert!(
-            damaged_value >= 6,
+            damaged_value >= 12,
             "only {damaged_value} of {tried} mutants reached the number parser with a value \
              that was itself damaged, so the parser is only ever being shown what was written"
         );
