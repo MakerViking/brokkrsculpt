@@ -1440,6 +1440,16 @@ impl Brokkr {
         // padding that positions it, so a press beside the menu still closes
         // it.
         //
+        // It does one thing more, and that one is not a capture. It answers
+        // for the pointer over the whole of its box (`helpers.rs:686-705`),
+        // and a stack hides the pointer from every layer under one that
+        // answers (`stack.rs:266-273`). So nothing beneath the card sees a
+        // hover or the wheel while the pointer is over it: turning the wheel
+        // over this menu does not zoom the camera behind it, as it does not
+        // over a modal card. Before the card was opaque that was already true
+        // over each entry, since a button answers too, and untrue over the
+        // captions and the gaps between them.
+        //
         // The body scrolls for the File menu's sake: with a full list of
         // recent files it is taller than a small window, and what fell off the
         // end was Save and every export.
@@ -4143,8 +4153,20 @@ fn modal_layer<'a>(card: impl Into<Element<'a, Message>>) -> Element<'a, Message
 ///
 /// The wheel is the other thing a wrapper could have taken, and does not. A
 /// scrollable captures a wheel event only when it actually scrolled
-/// (`scrollable.rs:880-898`), so over a menu that fits the wheel still reaches
-/// the viewport underneath and zooms the camera.
+/// (`scrollable.rs:880-898`), so content that fits never keeps the wheel for
+/// itself.
+///
+/// Whether the wheel then reaches the camera is not decided here. It is
+/// decided by what the scrollable sits in, because a layer of a stack that
+/// answers for the pointer hides it from every layer underneath
+/// (`stack.rs:266-273`):
+///
+/// * the tool's own menu lets the wheel through over a caption or a gap, and
+///   not over one of its buttons, which answer for the pointer themselves;
+/// * the two menus that drop from the title bar and every modal card are
+///   `opaque`, which answers over the whole of its box
+///   (`helpers.rs:686-705`). Over those the wheel goes nowhere unless the
+///   content scrolls.
 fn scroll_to_fit<'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> iced::widget::Scrollable<'a, Message> {
@@ -4871,15 +4893,27 @@ mod tests {
     ///
     /// Each "nothing happened" has its control, at the same point with the
     /// menu shut, so the point is seen to be over something that listens.
+    ///
+    /// **The wheel stops at the card as well**, and by a different route: it
+    /// is not captured, the viewport is simply never shown a pointer that is
+    /// over an opaque layer above it. So the camera does not zoom behind an
+    /// open menu, as it does not behind a modal card.
     #[test]
     fn a_press_on_the_help_menu_goes_no_further_than_the_menu() {
         use crate::interface::ScaleStep;
+
+        const WHEEL: iced::mouse::Event = iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        };
 
         let window = Size::new(1024.0, 768.0);
         let stored_a_view =
             |published: &[Message]| published.iter().any(|m| matches!(m, Message::TimelinePressed));
         let reached_the_viewport = |published: &[Message]| {
             published.iter().any(|m| matches!(m, Message::Pointer(PointerEvent::Pressed { .. })))
+        };
+        let zoomed = |published: &[Message]| {
+            published.iter().any(|m| matches!(m, Message::Pointer(PointerEvent::Scrolled { .. })))
         };
 
         let mut app = app();
@@ -4908,6 +4942,13 @@ mod tests {
         // is closed by clicking away from it.
         let (published, _) = sent(&mut view, window, &[(PRESS, beside_the_card)]).remove(0);
         assert!(reached_the_viewport(&published), "a press beside the menu went nowhere");
+
+        // The wheel, at the same two points: nothing behind the card, and the
+        // camera beside it.
+        let (published, _) = sent(&mut view, window, &[(WHEEL, over_the_viewport)]).remove(0);
+        assert!(published.is_empty(), "the wheel over the card reached {published:?}");
+        let (published, _) = sent(&mut view, window, &[(WHEEL, beside_the_card)]).remove(0);
+        assert!(zoomed(&published), "the wheel beside the menu went nowhere: {published:?}");
 
         // The button that can step sends its step, once, on the release.
         let larger = centre(found.text("A+"));
@@ -4946,6 +4987,8 @@ mod tests {
         assert!(stored_a_view(&published), "that point is not over the timeline: {published:?}");
         let (published, _) = sent(&mut view, window, &[(PRESS, over_the_viewport)]).remove(0);
         assert!(reached_the_viewport(&published), "that point is not over the viewport");
+        let (published, _) = sent(&mut view, window, &[(WHEEL, over_the_viewport)]).remove(0);
+        assert!(zoomed(&published), "the wheel at that point does not zoom: {published:?}");
         drop(view);
 
         // And at the other end of the table it is A+ that has nothing to
