@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use brokkr_core::{BrushKind, FalloffCurve, MaskFilter, MirrorAxis, PatternKind};
 use iced::widget::{
-    button, checkbox, column, container, mouse_area, opaque, pick_list, rich_text, row, scrollable,
-    sensor, slider, space, span, stack, text, text_editor, text_input,
+    button, checkbox, column, container, mouse_area, opaque, pick_list, responsive, rich_text, row,
+    scrollable, sensor, slider, space, span, stack, text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Length, Padding};
 
@@ -903,20 +903,94 @@ impl Brokkr {
                 .style(style)
                 .on_press(Message::LinkOpened(link.to_string()))
         };
-        let heading = row![
-            column![
+        // **Beside the words where there is room, and under them where there
+        // is not.** As one row this heading came apart in a narrow window. A
+        // row measures its shrink-sized children first and gives a child that
+        // fills whatever they leave (`iced_core-0.14.0/src/layout/flex.rs:
+        // 99-141`, `:191-245`), so the two buttons took what they wanted and
+        // the words had the rest. In the launch window at 200%, a layout 512
+        // wide and a heading 230 wide, the rest was 7.5 pixels. A word does
+        // not break, so the title stood three lines tall, the subtitle one
+        // word to a line, and "Join TinkerAtlas" was drawn on top of both. At
+        // 175% the words had 52 pixels and it was the same picture. That
+        // window is what pressing `A+` four times on this card makes, and
+        // pressing `A+` on this card is what somebody who cannot read it does
+        // first.
+        //
+        // **Under, because no way of sharing the line fits.** The title's
+        // longest word is about 121 pixels and the narrower button 118: 245
+        // with the gap, in 230. That rules out a fill portion for each side
+        // and a cap on either, which only move the squeeze from the words to
+        // the buttons.
+        //
+        // **`responsive`, because it is the one thing here that is told a
+        // width.** The application holds none for its window: `viewport_size`
+        // is the 3D view's. A wrapping row would have been the better tool,
+        // since it measures where this compares a width with a constant, but
+        // it offers every child the whole line and packs each line from the
+        // left (`iced_widget-0.14.2/src/row.rs:419`, `:452-480`). It cannot
+        // put the buttons at the far end of a line they share with the words,
+        // so it would have moved them in every window where this heading was
+        // already right. `responsive` hands its closure the width the heading
+        // is given (`responsive.rs:85-88`), and at [`HEADING_ROW_PX`] or more
+        // the closure builds the row exactly as it always was.
+        //
+        // **Its height is `Shrink`, and has to be.** It fills both ways unless
+        // told otherwise (`responsive.rs:44-45`), and a column or a row that
+        // is handed a child filling downwards fills downwards itself
+        // (`column.rs:148-149`, `row.rs:139-140`), all the way up to the
+        // scrollable every card sits in, which offers its content a height
+        // without end (`scrollable.rs:448-459`). Left to fill, this heading
+        // came out with a title of no height, and the card under it stopped
+        // scrolling in a window too short to hold it. Shrinking, it is as
+        // tall as what it built (`responsive.rs:97`).
+        //
+        // **Under the words the buttons keep to the right-hand end**, where
+        // the row has them, and that is geometry and not taste. A second
+        // press of `A+` with the pointer left where it was comes down on this
+        // heading a little right of the card's middle; see the scale control
+        // below. Buttons set from the left are what it would find there.
+        // Both were laid out and pressed: every window from 560 by 400 to
+        // 1700 by 2000 in steps of 40, with articles loaded, each step of the
+        // scale, the middle of `A+` and its four corners. With the buttons
+        // at the left the second press opened a web page in 227 of those
+        // windows, nearly square ones among them and from the middle of the
+        // button. At the right it did in 27, each a fifth taller than it is
+        // wide or more, and only from one corner. The row by itself, before
+        // it could change shape, did in 279.
+        let heading = responsive(move |given| {
+            let words = column![
                 text("Welcome to BrokkrSculpt").size(theme::TITLE_SIZE).color(theme::TEXT),
                 text("A sculpting tool for people who print what they make.")
                     .size(theme::TEXT_SIZE)
                     .color(theme::TEXT_DIM),
             ]
-            .spacing(theme::S1)
-            .width(Length::Fill),
-            atlas("Join TinkerAtlas", crate::articles::JOIN_URL, theme::tool_button_active),
-            atlas("Visit TinkerAtlas", crate::articles::VISIT_URL, theme::tool_button),
-        ]
-        .spacing(theme::S2)
-        .align_y(Alignment::Center);
+            .spacing(theme::S1);
+            let join =
+                atlas("Join TinkerAtlas", crate::articles::JOIN_URL, theme::tool_button_active);
+            let visit = atlas("Visit TinkerAtlas", crate::articles::VISIT_URL, theme::tool_button);
+            if given.width >= HEADING_ROW_PX {
+                row![words.width(Length::Fill), join, visit]
+                    .spacing(theme::S2)
+                    .align_y(Alignment::Center)
+                    .into()
+            } else {
+                // The buttons wrap as well, and for the same reason: side by
+                // side they are 245 pixels, and at 200% there are 230. A
+                // wrapping row lines its rows up with one another and no more
+                // (`row.rs:489-522`), so the container is what takes them to
+                // the end of the heading.
+                column![
+                    words,
+                    container(row![join, visit].spacing(theme::S2).wrap().align_x(Alignment::End))
+                        .width(Length::Fill)
+                        .align_x(Alignment::End),
+                ]
+                .spacing(theme::S2)
+                .into()
+            }
+        })
+        .height(Length::Shrink);
 
         let right = column![
             heading,
@@ -1013,9 +1087,20 @@ impl Brokkr {
                 .label("Check for updates")
                 .on_toggle(Message::UpdateCheckSet)
                 .text_size(theme::TEXT_SIZE_SMALL),
-            space::horizontal(),
-            update,
-            space::horizontal(),
+            // **The offer fills, so that Close is measured before it.** Between
+            // two spaces and shrink-sized it was measured ahead of Close, by
+            // the rule given above, and its label is a sentence too. With a
+            // build on offer in a window 585 wide it took all but 4 pixels of
+            // what the ticks had left, and at 512 all of it: Close was laid
+            // out in no width, its one word drawn past the edge of the card.
+            // Those are the launch window at 175% and 200%. A child that
+            // fills is measured after every child that does not
+            // (`iced_core-0.14.0/src/layout/flex.rs:99-141`, `:191-245`), so
+            // Close has its width first and it is the offer that wraps.
+            //
+            // Centred in what is left, which is where the two spaces held it,
+            // so in a window with room for the row nothing has moved.
+            container(update).width(Length::Fill).align_x(Alignment::Center),
             button(text("Close").size(theme::TEXT_SIZE))
                 .padding(Padding {
                     top: theme::S2,
@@ -4057,6 +4142,27 @@ const CARD_THUMB_PX: f32 = 120.0;
 /// footer off the screen. The page this mirrors scrolls its article column too.
 const GRID_HEIGHT_PX: f32 = 440.0;
 
+/// How wide the welcome screen's heading has to be given for its two buttons
+/// to sit beside its words, in logical pixels. Given less, they go underneath.
+///
+/// **About where the title would start to wrap beside them.** In the face this
+/// was measured in, the Noto Sans a machine without Inter falls back to, the
+/// title is 237 pixels and the two buttons with the gaps 251, so 488. Narrower
+/// than that the row has to break the title to keep the buttons beside it,
+/// and with the buttons underneath the title has its one line down to 237.
+///
+/// It is a threshold and not a measurement because the widget that chooses is
+/// handed a width and nothing to measure text with, and the margin is what
+/// makes that safe. The row only draws one thing over another once the words
+/// have less than their longest word, about 121 pixels, which is a heading
+/// 372 wide. A face would have to be more than a third wider than this one
+/// for a heading of 500 to get there.
+///
+/// On screen, in the launch window: the heading is 692 wide at 100% and about
+/// 540 at 125%, a row both times and laid out as it always was; from 150%,
+/// where it is about 400, the buttons are underneath.
+const HEADING_ROW_PX: f32 = 500.0;
+
 /// How many article cards sit side by side.
 const GRID_COLUMNS: usize = 2;
 
@@ -5159,5 +5265,362 @@ mod tests {
 
         // And one step per level, so no two depths can draw in the same place.
         assert_eq!(row_content_x(1) - row_content_x(0), INDENT_PER_DEPTH);
+    }
+
+    /// The box a label takes with `width` to itself and nothing beside it: one
+    /// line where that is room for one, and wrapped only as far as the width
+    /// forces where it is not.
+    ///
+    /// **This is how a test says "not squeezed" without knowing a font.** The
+    /// same words at the same size, measured by the same renderer. A label in
+    /// a card that comes to this box was offered that whole width, and one
+    /// that comes to anything narrower or taller was offered less, whatever
+    /// the glyphs on this machine measure.
+    fn alone(label: &str, size: f32, width: f32) -> Size {
+        let mut only: Element<'_, Message> = text(label).size(size).into();
+        let (node, _) = laid_out(&mut only, Size::new(width, f32::INFINITY));
+        node.size()
+    }
+
+    /// **The welcome screen's heading keeps its words whole in a narrow
+    /// window**, by putting its two buttons under them at the right-hand end,
+    /// and in a window with room it is the row it always was.
+    ///
+    /// The row measured the buttons first and gave the words what was left.
+    /// In the launch window at 200%, a layout 512 wide, that was 7.5 pixels:
+    /// the title's box came to 7.5 by 78 where the same title with the
+    /// heading to itself takes 121 by 52, the subtitle's to one word a line,
+    /// and both were drawn out of their boxes and under "Join TinkerAtlas".
+    /// That was seen on screen. At 175%, 585 wide, the words had 52 pixels
+    /// and the title was three lines there as well.
+    ///
+    /// **No two boxes ever overlapped, which is why this compares sizes.** A
+    /// label's box is cut to the width it was offered whatever its glyphs
+    /// need, so the broken heading laid out as four tidy boxes side by side
+    /// and only drew as a pile. What gives it away is a box smaller than the
+    /// words in it. So every label here has to come to the box it takes
+    /// [`alone`] in the width it should have been offered, and a label that
+    /// does, in a box that touches no other, is drawn over nothing.
+    ///
+    /// Each width is laid out with the articles and without. The articles
+    /// make the card scroll, and the scrollbar takes fourteen pixels from the
+    /// heading: 230 and 244 at 200%, and the two buttons side by side are 245
+    /// in the face this was written in, so there the second goes under the
+    /// first. Whether it does is asked of the boxes and not assumed.
+    ///
+    /// The wide half is every place the row put anything, written out from
+    /// the row's own tokens: the words at the left, "Visit TinkerAtlas"
+    /// ending where the card's padding starts, "Join TinkerAtlas" one gap to
+    /// its left, both centred on the words. It held before the heading could
+    /// change shape, at 100% and at 125%, and has to go on holding.
+    #[test]
+    fn the_welcome_heading_puts_its_buttons_under_its_words_in_a_narrow_window() {
+        const TITLE: &str = "Welcome to BrokkrSculpt";
+        const SUBTITLE: &str = "A sculpting tool for people who print what they make.";
+        const JOIN: &str = "Join TinkerAtlas";
+        const VISIT: &str = "Visit TinkerAtlas";
+
+        /// What the layout says about the heading: the two edges it was given
+        /// to work between, where it ends, and the box of each of its labels.
+        struct Heading {
+            left: f32,
+            right: f32,
+            bottom: f32,
+            title: Rectangle,
+            subtitle: Rectangle,
+            join: Rectangle,
+            visit: Rectangle,
+        }
+
+        impl Heading {
+            fn given(&self) -> f32 {
+                self.right - self.left
+            }
+        }
+
+        /// The launch window at some scale when there are articles to make it
+        /// scroll, and a window tall enough for the whole card when not.
+        fn heading(width: f32, articles: bool) -> Heading {
+            let mut app = app();
+            app.welcome = true;
+            if articles {
+                app.feed = crate::articles::Feed::Ready(
+                    (1..=4)
+                        .map(|number| crate::articles::Article {
+                            title: format!("Article {number}"),
+                            link: format!("https://tinkeratlas.com/articles/{number}"),
+                            summary: "What somebody made, and how.".to_string(),
+                            date: "2026-12-01".to_string(),
+                            thumbnail: None,
+                        })
+                        .collect(),
+                );
+            }
+            let height = if articles { width * 0.75 } else { 1600.0 };
+            let mut view = app.view();
+            let (node, found) = laid_out(&mut view, Size::new(width, height));
+            let card = Layout::new(&node).child(1).child(0).child(0).child(0).bounds();
+
+            // The line under the heading starts at the same left edge and
+            // sits one of the column's gaps below it. The right edge is the
+            // card's, less its padding.
+            let under = found.text("Latest from TinkerAtlas");
+            assert!(
+                close_to(under.x, card.x + theme::S5 + 220.0 + theme::S5),
+                "the right-hand column does not start where the card's sizes put it: {under:?}"
+            );
+            Heading {
+                left: under.x,
+                right: card.x + card.width - theme::S5,
+                bottom: under.y - theme::S3,
+                title: found.text(TITLE),
+                subtitle: found.text(SUBTITLE),
+                join: found.text(JOIN),
+                visit: found.text(VISIT),
+            }
+        }
+
+        /// One of the two buttons, from the box of its label: the label and
+        /// the padding the card puts round it.
+        fn button_around(label: Rectangle) -> Rectangle {
+            Rectangle {
+                x: label.x - theme::S4,
+                y: label.y - theme::S2,
+                width: label.width + 2.0 * theme::S4,
+                height: label.height + 2.0 * theme::S2,
+            }
+        }
+
+        fn the_size_of(found: Rectangle, whole: Size) -> bool {
+            close_to(found.width, whole.width) && close_to(found.height, whole.height)
+        }
+
+        // Narrow: the launch window at 200%, 175% and 150%.
+        for width in [512.0, 585.0, 683.0] {
+            for articles in [true, false] {
+                let at = format!("{width} wide, articles {articles}");
+                let heading = heading(width, articles);
+                let given = heading.given();
+                assert!(given < HEADING_ROW_PX, "{given} is no narrow heading, at {at}");
+
+                // Every label has the whole width, the buttons' less their
+                // padding.
+                assert!(
+                    the_size_of(heading.title, alone(TITLE, theme::TITLE_SIZE, given)),
+                    "the title was squeezed at {at}: {:?}",
+                    heading.title
+                );
+                assert!(
+                    the_size_of(heading.subtitle, alone(SUBTITLE, theme::TEXT_SIZE, given)),
+                    "the subtitle was squeezed at {at}: {:?}",
+                    heading.subtitle
+                );
+                for (label, found) in [(JOIN, heading.join), (VISIT, heading.visit)] {
+                    let whole = alone(label, theme::TEXT_SIZE, given - 2.0 * theme::S4);
+                    assert!(the_size_of(found, whole), "{label} was squeezed at {at}: {found:?}");
+                }
+
+                // The words from the left edge down, and the buttons under
+                // them from the right: side by side where the two fit, and
+                // one under the other where they do not. Either way the last
+                // thing on the last line is Visit, ending where the row ends
+                // it.
+                let title = heading.title;
+                let subtitle = heading.subtitle;
+                let join = button_around(heading.join);
+                let visit = button_around(heading.visit);
+                assert!(close_to(title.x, heading.left), "the title moved at {at}: {title:?}");
+                assert!(
+                    close_to(subtitle.x, heading.left)
+                        && close_to(subtitle.y, title.y + title.height + theme::S1),
+                    "the subtitle is not under the title at {at}: {subtitle:?}"
+                );
+                assert!(
+                    close_to(join.y, subtitle.y + subtitle.height + theme::S2),
+                    "Join is not under the words at {at}: {join:?}"
+                );
+                assert!(
+                    close_to(visit.x + visit.width, heading.right),
+                    "Visit does not end at the card's padding at {at}: {visit:?}"
+                );
+                let beside = join.width + theme::S2 + visit.width <= given;
+                let expected = if beside {
+                    (visit.x - theme::S2, join.y)
+                } else {
+                    (heading.right, join.y + join.height + theme::S2)
+                };
+                assert!(
+                    close_to(join.x + join.width, expected.0) && close_to(visit.y, expected.1),
+                    "Join ends at {} and Visit is {} down, not {expected:?}, at {at}, beside {beside}",
+                    join.x + join.width,
+                    visit.y
+                );
+                // As tall as what is in it, which a heading left to fill
+                // downwards is not: inside the card's scrollable it came out
+                // with a title of no height.
+                assert!(
+                    close_to(heading.bottom, visit.y + visit.height),
+                    "the heading ends at {} and its last button at {}, at {at}",
+                    heading.bottom,
+                    visit.y + visit.height
+                );
+
+                // Inside the heading, and clear of one another.
+                let boxes = [
+                    ("the title", title),
+                    ("the subtitle", subtitle),
+                    (JOIN, join),
+                    (VISIT, visit),
+                ];
+                for (index, (name, each)) in boxes.iter().enumerate() {
+                    assert!(
+                        each.x >= heading.left - 0.01
+                            && each.x + each.width <= heading.right + 0.01,
+                        "{name} leaves the heading at {at}: {each:?}"
+                    );
+                    for (other_name, other) in &boxes[index + 1..] {
+                        assert!(
+                            !each.intersects(other),
+                            "{name} and {other_name} overlap at {at}: {each:?} {other:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Wide: the launch window at 125% and at 100%.
+        for width in [819.0, 1024.0] {
+            for articles in [true, false] {
+                let at = format!("{width} wide, articles {articles}");
+                let heading = heading(width, articles);
+                let given = heading.given();
+                assert!(given >= HEADING_ROW_PX, "{given} is no wide heading, at {at}");
+
+                // The buttons whole, at the far end, one gap apart.
+                for (label, found) in [(JOIN, heading.join), (VISIT, heading.visit)] {
+                    let whole = alone(label, theme::TEXT_SIZE, given);
+                    assert!(the_size_of(found, whole), "{label} was squeezed at {at}: {found:?}");
+                }
+                let join = button_around(heading.join);
+                let visit = button_around(heading.visit);
+                assert!(
+                    close_to(visit.x + visit.width, heading.right),
+                    "Visit does not end at the card's padding at {at}: {visit:?}"
+                );
+                assert!(
+                    close_to(join.x + join.width + theme::S2, visit.x),
+                    "Join is not one gap left of Visit at {at}: {join:?}"
+                );
+
+                // The words in everything the buttons leave, from the left.
+                let title = heading.title;
+                let subtitle = heading.subtitle;
+                let left_over = given - 2.0 * theme::S2 - join.width - visit.width;
+                assert!(
+                    close_to(title.x, heading.left)
+                        && the_size_of(title, alone(TITLE, theme::TITLE_SIZE, left_over)),
+                    "the title is not what the row made it at {at}: {title:?}"
+                );
+                assert!(
+                    close_to(subtitle.x, heading.left)
+                        && close_to(subtitle.y, title.y + title.height + theme::S1)
+                        && the_size_of(subtitle, alone(SUBTITLE, theme::TEXT_SIZE, left_over)),
+                    "the subtitle is not what the row made it at {at}: {subtitle:?}"
+                );
+
+                // The buttons centred on the words, and the heading as tall
+                // as the words, which are the taller.
+                let words_end = subtitle.y + subtitle.height;
+                let middle = (title.y + words_end) / 2.0;
+                for (name, button) in [(JOIN, join), (VISIT, visit)] {
+                    assert!(
+                        close_to(button.y + button.height / 2.0, middle),
+                        "{name} is not centred on the words at {at}: {button:?}"
+                    );
+                }
+                assert!(
+                    close_to(heading.bottom, words_end),
+                    "the heading ends at {} and its words at {words_end}, at {at}",
+                    heading.bottom
+                );
+            }
+        }
+    }
+
+    /// **A build on offer takes nothing from Close.**
+    ///
+    /// The welcome screen's last row is two ticks, the offer and Close. The
+    /// offer was a shrink-sized button ahead of Close in the row, a row hands
+    /// out width in that order, and the offer's label is a sentence. With a
+    /// build on offer in a window 585 wide Close was left 4 pixels, and at
+    /// 512 none: its label was laid out in a box of no width and drawn past
+    /// the edge of the card. Those are the launch window at 175% and 200%,
+    /// and a build on offer is what anybody a release behind sees.
+    ///
+    /// **The comparison is the same row with nothing on offer**, in the same
+    /// window, so what this machine's fonts make of the two ticks does not
+    /// come into it: whatever they leave Close, an offer has to leave it the
+    /// same, in the same place.
+    ///
+    /// And the offer is half way between the second tick and Close, which is
+    /// where the two spaces either side of it used to hold it. In a window
+    /// with room for the row that is the whole of where it was.
+    #[test]
+    fn a_build_on_offer_takes_nothing_from_close() {
+        /// The second tick, Close's label and the offer's, if there is one.
+        fn foot(width: f32, on_offer: bool) -> (Rectangle, Rectangle, Option<Rectangle>) {
+            let mut app = app();
+            app.welcome = true;
+            if on_offer {
+                app.offer = Some(crate::update::Offer {
+                    build: 1044,
+                    running: 1043,
+                    known_bad: false,
+                    requires_reinstall: false,
+                    payload: None,
+                    seq: 1,
+                    key_epoch: 0,
+                });
+            }
+            let mut view = app.view();
+            let (_, found) = laid_out(&mut view, Size::new(width, 1600.0));
+            // The offer's label is the one run of text that names its build.
+            let offers: Vec<Rectangle> = found
+                .texts
+                .iter()
+                .filter(|(text, _)| text.contains("1044"))
+                .map(|(_, bounds)| *bounds)
+                .collect();
+            assert_eq!(offers.len(), usize::from(on_offer), "the offer is drawn {offers:?}");
+            (found.text("Check for updates"), found.text("Close"), offers.first().copied())
+        }
+
+        for width in [512.0, 585.0, 1024.0] {
+            let (_, plain, _) = foot(width, false);
+            let (_, close, _) = foot(width, true);
+            assert!(
+                close_to(close.x, plain.x)
+                    && close_to(close.width, plain.width)
+                    && close_to(close.height, plain.height),
+                "at {width} wide an offer made Close {close:?}, from {plain:?}"
+            );
+        }
+
+        // Where the offer is, in the window the card was drawn for. Its
+        // button and Close's from their labels and their padding, and the gap
+        // the row puts either side of the offer.
+        let (tick, close, offer) = foot(1024.0, true);
+        let offer = offer.expect("counted a moment ago");
+        let from = tick.x + tick.width + theme::S3;
+        let to = close.x - theme::S5 - theme::S3;
+        let (left, right) = (offer.x - theme::S4, offer.x + offer.width + theme::S4);
+        assert!(
+            left >= from - 0.01 && right <= to + 0.01,
+            "the offer runs from {left} to {right}, outside {from} to {to}"
+        );
+        assert!(
+            close_to((left + right) / 2.0, (from + to) / 2.0),
+            "the offer is not half way between the tick and Close: {offer:?}"
+        );
     }
 }
