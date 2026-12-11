@@ -182,10 +182,22 @@ impl std::fmt::Display for Scale {
 /// a file with the key twice is a file somebody edited, and the line they will
 /// look at first is the first one.
 ///
+/// **A byte-order mark in front of the file is not part of the key.** Notepad
+/// saving as "UTF-8 with BOM" puts U+FEFF before the first character, and the
+/// shared scanner trims with `str::trim`, which does not count that character
+/// as white space. A file made by hand with the key on its first line then
+/// had a key spelt `\u{feff}scale_percent`, matched nothing, and read as the
+/// default with no word of complaint -- from a file that looks correct in
+/// every editor, made by somebody who could not read the interface well
+/// enough to use the control. One mark is taken off the front and no more.
+/// A file this application wrote was never affected: its first line is a
+/// comment, so a mark added to it later lands on a line that is skipped.
+///
 /// Its own function so that the test which mangles this file can count how
 /// many of its mutants still get this far, through the code that really
 /// decides it.
 fn value_in(text: &str) -> Option<&str> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     crate::paths::entries(text).find(|(key, _)| *key == KEY).map(|(_, value)| value)
 }
 
@@ -586,6 +598,33 @@ mod tests {
             .expect("temp is writable");
         assert_eq!(read_from(Some(&path)), Scale(200), "the second occurrence won");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// **A file made by hand in Notepad is read for what it says.**
+    ///
+    /// "UTF-8 with BOM" is one of the encodings Notepad offers, and it puts
+    /// three bytes in front of the first character. A file somebody typed
+    /// from nothing has the key on that first line, so the mark was glued to
+    /// the key, the key matched nothing, and 150 read as 100.
+    ///
+    /// The control is the same bytes under somebody else's key. Taking the
+    /// mark off must not be what makes a line ours.
+    #[test]
+    fn a_byte_order_mark_in_front_of_the_key_does_not_hide_it() {
+        assert_eq!(
+            parse_bytes(b"\xef\xbb\xbfscale_percent = 150\r\n"),
+            Scale(150),
+            "a byte-order mark before the key hid the key"
+        );
+        assert_eq!(
+            parse_bytes(b"\xef\xbb\xbfsomething_else = 150\r\n"),
+            Scale(100),
+            "another key answered for ours once the mark was off it"
+        );
+        // And in front of a file this application wrote, where the mark lands
+        // on the header's first line: read before, and still read.
+        let marked = format!("\u{feff}{}", render(Scale(175)));
+        assert_eq!(parse_bytes(marked.as_bytes()), Scale(175));
     }
 
     /// A seeded xorshift, so a failure is reproducible from the seed printed
