@@ -19,7 +19,9 @@
 //! - Smooth blends toward the average of the neighbouring values.
 //! - Flatten blends toward the tangent plane under the cursor.
 //! - Clay blends toward a plane held slightly outside the surface, kept to the
-//!   direction that adds material, which is how clay is actually built up.
+//!   direction that adds material, which is how clay is actually built up. The
+//!   plane sits no further out than one stamp of draw would push the surface,
+//!   so a stroke cannot climb its own work.
 //!
 //! Four of them move material, and those have to be handled with more care.
 //! Inflate offsets the whole level set, which moves every point of the surface
@@ -69,11 +71,31 @@ use crate::pattern::{Pattern, Prepared};
 use crate::region::FieldRegion;
 use crate::volume::{BrickPreview, BrickVerdict, Volume};
 
-/// How far outside the surface the clay plane sits, as a fraction of radius.
+/// How far outside the surface the clay plane sits, in units of the stamp's
+/// displacement: the distance Draw would push the surface at full weight,
+/// which [`MAX_STAMP_VOXELS`] caps.
 ///
-/// Zero would make clay identical to flatten. Too large and it stops following
-/// the form and just deposits a slab.
-const CLAY_OFFSET: f32 = 0.35;
+/// One, so a stamp's blend toward the plane raises the surface under its
+/// centre by `weight` displacements -- exactly what one stamp of Draw moves it
+/// -- and the plane itself can never sit more than a voxel off the surface.
+/// Zero would make clay identical to flatten.
+///
+/// It used to be a third of the RADIUS, whatever the strength. That put the
+/// target well outside the narrow band on any brush wider than a few voxels,
+/// and with no per stamp cap behind it: every stamp re-placed the plane from
+/// the surface the one before had raised, so a stroke climbed its own work.
+/// Measured on a 30 mm sphere with a 3 mm brush at 0.25 mm voxels, one pass
+/// rose 0.6 mm at strength 0.15, 2.0 mm at 0.6, and 8.9 mm -- straight off
+/// the model -- at 0.75. The cap belongs on the TARGET, not on the blend: a
+/// blend toward an unbounded target clamped afterwards saturates, which is
+/// the failure `admit` exists for.
+///
+/// The plane is re-placed every stamp, so clay still follows the form rather
+/// than laying a slab. It is not quite the same bead it was, though: across
+/// the stroke a default pass on that sphere stands at 69% of its centre height
+/// 1.5 mm off the line, where it used to stand at 54%. Fuller shoulders, from
+/// blending harder toward a nearer plane.
+const CLAY_HEIGHT_IN_DISPLACEMENTS: f32 = 1.0;
 
 /// Most a single stamp may move the surface, in voxels.
 ///
@@ -382,6 +404,15 @@ impl BrushKind {
             BrushKind::Paint => 1.0,
             // Smoothing at full strength erases detail in one pass.
             BrushKind::Smooth => 0.4,
+            // Where a pass lays what 0.15 used to: about 0.6 mm on a 30 mm
+            // sphere with a 3 mm brush at 0.25 mm voxels. Clay's plane once
+            // sat a third of the radius off the surface whatever the strength,
+            // so 0.15 already built that much and anything near the top of the
+            // slider ran off the model. With the plane capped at Draw's
+            // displacement (see `CLAY_HEIGHT_IN_DISPLACEMENTS`) a pass rises
+            // with strength much as Draw's does, so the default had to move
+            // up for the brush to feel the same.
+            BrushKind::Clay => 0.65,
             _ => 0.15,
         }
     }
@@ -1277,11 +1308,12 @@ impl Brush {
         let region = &scratch.region;
 
         // Reference plane for clay and flatten, in world space. Clay holds it
-        // just outside the surface so material builds up to it.
+        // just outside the surface so material builds up to it, and no further
+        // out than Draw's own displacement. See `CLAY_HEIGHT_IN_DISPLACEMENTS`.
         let plane_point = match self.kind {
             BrushKind::Clay => {
-                stamp.centre
-                    + stamp.normal * (self.radius * CLAY_OFFSET * stamp.direction.outward_sign())
+                let height = displacement * CLAY_HEIGHT_IN_DISPLACEMENTS * voxel_size;
+                stamp.centre + stamp.normal * (height * stamp.direction.outward_sign())
             }
             _ => stamp.centre,
         };
@@ -5562,6 +5594,178 @@ mod mask_tests {
                 volume.sample_world(point + Vec3::new(0.0, step as f32, 0.0)),
                 expected,
                 "a fully masked stroke moved the field at step {step}"
+            );
+        }
+    }
+}
+
+/// Whole strokes, laid down the way the app lays them: a pointer event finds
+/// the surface under it, the stroke walker spaces stamps along the way, and
+/// each stamp takes its normal from the field where it lands. One stamp at a
+/// time cannot show the fault these exist for, Clay climbing its own work,
+/// because it only appears once a stamp reads what the stamp before it wrote.
+#[cfg(test)]
+mod stroke_tests {
+    use super::*;
+    use crate::raycast::raycast;
+    use crate::stroke::Stroke;
+
+    /// The voxel size every measurement here is quoted at.
+    const VOXEL: f32 = 0.25;
+
+    /// One pass of `brush` along `path`, sampled at pointer events `0..=events`.
+    ///
+    /// `path(t)` gives a point well above the surface and the direction to look
+    /// down from it, for `t` from 0 to 1, which is what a cursor moving over
+    /// the model amounts to. Every event raycasts the CURRENT field, so a
+    /// stamp lands on whatever the stamps before it built.
+    fn pass(
+        volume: &mut Volume,
+        brush: &Brush,
+        direction: BrushDirection,
+        symmetry: Symmetry,
+        events: usize,
+        path: impl Fn(f32) -> (Vec3, Vec3),
+    ) {
+        let mut stroke = Stroke::new();
+        let mut centres = Vec::new();
+        let mut scratch = BrushScratch::new();
+        let spacing = brush.spacing(volume.voxel_size());
+        for event in 0..=events {
+            let (eye, look) = path(event as f32 / events as f32);
+            let Some(hit) = raycast(volume, eye, look, 40.0) else {
+                continue;
+            };
+            centres.clear();
+            if event == 0 {
+                stroke.begin(hit.position, &mut centres);
+            } else {
+                stroke.advance(hit.position, spacing, &mut centres);
+            }
+            let tangent = stroke.direction().unwrap_or(Vec3::ZERO);
+            for centre in centres.iter().copied() {
+                let normal = volume.gradient_world(centre);
+                let stamp = Stamp::new(centre, normal, direction).with_tangent(tangent);
+                brush.apply_symmetric(volume, &stamp, symmetry, Vec3::ZERO, &mut scratch);
+            }
+        }
+    }
+
+    /// The 30 mm sphere the Clay figures are quoted on.
+    fn ball() -> Volume {
+        let mut volume = Volume::new(VOXEL);
+        volume.seed_sphere(Vec3::ZERO, 15.0);
+        volume
+    }
+
+    /// Where the equator of [`ball`] is at `angle` radians round from +X: the
+    /// point to look down from, and the direction to look.
+    fn above_the_equator(angle: f32) -> (Vec3, Vec3) {
+        let out = Vec3::new(angle.cos(), angle.sin(), 0.0);
+        (out * 25.0, -out)
+    }
+
+    /// How far one pass along the sphere's equator raises the surface, in
+    /// millimetres: the mean over the middle 9 mm of a 21 mm pass.
+    ///
+    /// A mean, because Clay's plateau is not perfectly level. Each stamp places
+    /// its plane from the surface the one before raised, so the height rings a
+    /// little after the start of the stroke before settling, and a single
+    /// probe lands on a crest or a trough by chance. The ends are left out:
+    /// the first stamps build on untouched surface and the last ones taper.
+    fn height_of_one_pass(kind: BrushKind, strength: f32) -> f32 {
+        let mut volume = ball();
+        let brush = Brush { kind, radius: 3.0, strength, ..Brush::default() };
+        // About thirty stamps at this radius, with the pointer reporting every
+        // 0.3 mm, which is finer than the stamp spacing as it is in the app.
+        pass(&mut volume, &brush, BrushDirection::Add, Symmetry::OFF, 70, |t| {
+            above_the_equator(1.4 * (t - 0.5))
+        });
+        let probes = -6..=6;
+        let total: f32 = probes
+            .clone()
+            .map(|step| {
+                let (eye, look) = above_the_equator(step as f32 * 0.05);
+                let hit = raycast(&volume, eye, look, 40.0).expect("the ray missed the sphere");
+                25.0 - hit.distance - 15.0
+            })
+            .sum();
+        total / probes.count() as f32
+    }
+
+    /// Clay used to place its plane a third of the radius off the surface
+    /// whatever the strength, with no per stamp cap, and every stamp re-placed
+    /// it from the surface the one before had raised. Measured before the fix
+    /// on this setup: 0.60 mm a pass at 0.15, 1.20 at 0.3, 1.97 at 0.6, 4.8 at
+    /// 0.65, and at 0.75 a single pass climbed 8.9 mm, straight off the model.
+    #[test]
+    fn a_pass_of_clay_rises_steadily_with_strength_and_stops_near_draw() {
+        let strengths = [0.05, 0.15, 0.3, 0.5, 0.75, 1.0];
+        let heights: Vec<f32> =
+            strengths.iter().map(|s| height_of_one_pass(BrushKind::Clay, *s)).collect();
+        for pair in heights.windows(2) {
+            assert!(pair[1] > pair[0], "clay did not rise with strength: {heights:?}");
+        }
+        // Steadily, not in a jump: no step in strength may more than
+        // proportionally raise the pass. A runaway shows up here first.
+        for (pair, s) in heights.windows(2).zip(strengths.windows(2)) {
+            assert!(
+                pair[1] / pair[0] <= (s[1] / s[0]) * 1.1,
+                "clay jumped from {} mm at {} to {} mm at {}: {heights:?}",
+                pair[0],
+                s[0],
+                pair[1],
+                s[1]
+            );
+        }
+        let draw = height_of_one_pass(BrushKind::Draw, 1.0);
+        let clay = heights[heights.len() - 1];
+        assert!(
+            (0.75..=1.25).contains(&(clay / draw)),
+            "at full strength a pass of clay is {clay} mm and of draw {draw} mm"
+        );
+    }
+
+    /// Users who never touch the slider should feel no change: one pass at
+    /// Clay's default stays where it was, about 0.6 mm on this setup.
+    #[test]
+    fn a_pass_of_clay_at_its_default_strength_lays_about_six_tenths_of_a_millimetre() {
+        let height = height_of_one_pass(BrushKind::Clay, BrushKind::Clay.default_strength());
+        assert!((0.45..=0.75).contains(&height), "a default pass of clay laid {height} mm");
+    }
+
+    /// How far one stamp at the top of the sphere raises the surface under its
+    /// centre, in millimetres.
+    fn rise_of_one_stamp(kind: BrushKind, strength: f32, pressure: f32) -> f32 {
+        let mut volume = ball();
+        let brush = Brush { kind, radius: 3.0, strength, ..Brush::default() };
+        let point = Vec3::new(15.0, 0.0, 0.0);
+        let stamp = Stamp::new(point, Vec3::X, BrushDirection::Add)
+            .with_pressure(pressure)
+            .with_tangent(Vec3::Y);
+        brush.apply(&mut volume, &stamp, &mut BrushScratch::new());
+        let hit = raycast(&volume, Vec3::new(25.0, 0.0, 0.0), -Vec3::X, 40.0)
+            .expect("the ray along -X missed the sphere");
+        hit.position.x - 15.0
+    }
+
+    /// One stamp of Clay may raise the surface no further than one of Draw
+    /// may push it, which is `MAX_STAMP_VOXELS` at full strength, and less in
+    /// proportion to strength and pressure. Measured before the fix: 0.87 mm
+    /// from one full strength stamp, past the whole narrow band.
+    #[test]
+    fn one_stamp_of_clay_is_capped_like_draw_and_scales_with_pressure() {
+        let cap = MAX_STAMP_VOXELS * VOXEL;
+        let full = rise_of_one_stamp(BrushKind::Clay, 1.0, 1.0);
+        assert!(full > 0.5 * cap, "a full strength stamp of clay barely rose: {full} mm");
+        assert!(full <= cap * 1.05, "one stamp of clay rose {full} mm, past the {cap} mm cap");
+        let half_pressure = rise_of_one_stamp(BrushKind::Clay, 1.0, 0.5);
+        let half_strength = rise_of_one_stamp(BrushKind::Clay, 0.5, 1.0);
+        for (what, rise) in [("pressure", half_pressure), ("strength", half_strength)] {
+            let fraction = rise / full;
+            assert!(
+                (0.4..=0.6).contains(&fraction),
+                "half the {what} gave {fraction} of a full stamp's rise ({rise} of {full} mm)"
             );
         }
     }

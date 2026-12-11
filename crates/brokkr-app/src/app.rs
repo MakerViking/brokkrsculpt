@@ -20846,9 +20846,12 @@ mod mask_tool_tests {
 
         update(&mut app, Message::ToolChanged(Tool::Mask));
         assert_eq!(app.tool, Tool::Sculpt);
+        // Clay's own default, which is not Draw's: see
+        // `BrushKind::default_strength`.
         assert!(
-            (app.brush.strength - 0.15).abs() < 1.0e-6,
-            "clay came back at the mask's strength"
+            (app.brush.strength - BrushKind::Clay.default_strength()).abs() < 1.0e-6,
+            "clay came back at {} rather than its own strength",
+            app.brush.strength
         );
 
         update(&mut app, Message::ToolChanged(Tool::Mask));
