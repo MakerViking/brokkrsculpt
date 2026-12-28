@@ -15,6 +15,8 @@
 //! Set `BROKKR_DUMP_FRAMES=<directory>` to also write the frames out as binary
 //! PPM for a human to look at.
 
+use std::sync::OnceLock;
+
 use brokkr_core::{
     BrickCoord, BrickMesh, Brush, BrushDirection, BrushKind, BrushScratch, INSIDE, MeshScratch,
     NARROW_BAND, OUTSIDE, Pattern, PatternKind, Stamp, Volume,
@@ -59,22 +61,41 @@ struct Harness {
     view_projection: glam::Mat4,
 }
 
-/// The one `wgpu::Instance` every test in this binary opens its device from.
+/// The one device every test in this binary draws with, or `None` when the
+/// machine has no usable adapter.
 ///
-/// **One, because two at a time crash.** The test harness runs these tests on
-/// several threads, and each used to open an instance of its own and drop it
-/// moments later. On GitHub's Linux runner that killed the process with a
-/// segmentation fault inside the Vulkan loader in roughly two runs out of
-/// five, and never when the tests ran one at a time. Sharing the instance
-/// takes the loader out of the race and leaves the tests parallel; the device,
-/// which is what a test can dirty, is still each test's own.
+/// **One, because opening several at once crashes.** The test harness runs
+/// these tests on several threads, and each used to open an instance and a
+/// device of its own. A debug build names every object it creates, and to pass
+/// a name on, the Vulkan loader (1.4.341, on GitHub's Linux runner) walks a
+/// list of every driver and device in the process. Another thread still opening
+/// its instance unloads the drivers that found no hardware, which frees entries
+/// in that list under the walk. The result was a segmentation fault in most
+/// runs, and none when the tests ran one at a time. Later loaders take the
+/// right lock (KhronosGroup/Vulkan-Loader pull request 1866).
 ///
-/// `brokkr-gpu`'s pool tests and `brokkr-app`'s viewport tests keep a copy of
-/// this, because they are separate binaries and so separate processes. A new
-/// test that needs a device wants the shared one too, not `Instance::new`.
-fn shared_instance() -> &'static wgpu::Instance {
-    static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
-    INSTANCE.get_or_init(|| wgpu::Instance::new(&wgpu::InstanceDescriptor::default()))
+/// Sharing only the instance is not enough: wgpu's OpenGL backend panics when
+/// two threads ask one instance for an adapter together, and the loader frees
+/// devices under the same walk. With one device, nothing is opened or closed
+/// while a test is running.
+///
+/// The tests still run in parallel, and each makes its own textures, buffers
+/// and renderer. `brokkr-gpu`'s pool tests and `brokkr-app`'s viewport tests
+/// keep a copy of this, being separate binaries and so separate processes. A
+/// new test that needs a device wants the shared one, not `Instance::new`.
+fn shared_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    static SHARED: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+            let adapter = pollster::block_on(
+                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            )
+            .ok()?;
+            eprintln!("offscreen test adapter: {:?}", adapter.get_info());
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        })
+        .clone()
 }
 
 impl Harness {
@@ -85,14 +106,7 @@ impl Harness {
     }
 
     fn in_format(format: wgpu::TextureFormat) -> Option<Self> {
-        let instance = shared_instance();
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .ok()?;
-        eprintln!("offscreen test adapter: {:?}", adapter.get_info());
-
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let (device, queue) = shared_device()?;
 
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen target"),

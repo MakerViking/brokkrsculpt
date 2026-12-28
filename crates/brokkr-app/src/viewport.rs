@@ -1403,17 +1403,29 @@ mod tests {
 /// the pool can tell you whether the real one kept the slot.
 #[cfg(test)]
 mod apply_tests {
+    use std::sync::OnceLock;
+
     use super::*;
     use brokkr_core::Vertex;
 
-    /// The one `wgpu::Instance` every test in this binary opens its device from.
+    /// The one device every test in this binary uses, or `None` when this
+    /// machine has no adapter.
     ///
-    /// One, because several created and dropped at once segfault inside the
-    /// Vulkan loader on GitHub's Linux runner. `shared_instance` in
-    /// `brokkr-gpu/tests/offscreen.rs` has the whole story.
-    fn shared_instance() -> &'static wgpu::Instance {
-        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
-        INSTANCE.get_or_init(|| wgpu::Instance::new(&wgpu::InstanceDescriptor::default()))
+    /// One, because opening several at once segfaults inside the Vulkan loader
+    /// on GitHub's Linux runner. `shared_device` in `brokkr-gpu/tests/offscreen.rs`
+    /// has the whole story.
+    fn shared_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        static SHARED: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+                let adapter = pollster::block_on(
+                    instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+                )
+                .ok()?;
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+            })
+            .clone()
     }
 
     /// A device, or `None` on a machine with no adapter -- but a FAILURE on CI,
@@ -1426,16 +1438,8 @@ mod apply_tests {
     /// `CI` is set to `true` by GitHub Actions for every step, and by every
     /// other runner worth naming.
     fn device_or_skip(what: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = shared_instance();
-        let opened =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .ok()
-                .and_then(|adapter| {
-                    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                        .ok()
-                });
-        if opened.is_some() {
-            return opened;
+        if let Some(device) = shared_device() {
+            return Some(device);
         }
         eprintln!("no usable wgpu adapter, skipping the {what} test");
         assert!(

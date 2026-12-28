@@ -56,6 +56,7 @@ jobs:
             local code=$?
             echo "RESULT $label exit=$code $(( $(date +%s) - s ))s $(grep -oE '[0-9]+ passed' /tmp/out.log | head -1)"
             grep -m1 'skipping the' /tmp/out.log
+            [ $code = 101 ] && grep -m3 -A1 'panicked at' /tmp/out.log
             for c in $(ls /tmp/core.* 2>/dev/null); do
               if [ $(ls /tmp/keep | grep -c "^$label@") -lt 2 ]; then
                 echo "$bin" > /tmp/keep/$label@${c##*.}; sudo mv "$c" /tmp/kept.${c##*.}
@@ -64,10 +65,9 @@ jobs:
           }
           cd crates/brokkr-gpu
           C=$(cat /tmp/control.offscreen); F=$(cat /tmp/fixed.offscreen)
-          for i in $(seq 1 25); do
+          for i in $(seq 1 40); do
             run offscreen-fixed "$F"
-            if [ $((i % 5)) -lt 3 ]; then run offscreen-control "$C"; fi
-            if [ $((i % 5)) -ge 3 ]; then VK_DRIVER_FILES=$LVP run offscreen-lvponly "$C"; fi
+            if [ $((i % 8)) -lt 3 ]; then run offscreen-control "$C"; fi
           done
           for i in $(seq 1 40); do
             for t in control fixed; do
@@ -76,6 +76,14 @@ jobs:
             done
           done
           exit 0
+      - name: Test the renderer, and confirm it really rendered
+        run: |
+          set -o pipefail
+          cargo test -p brokkr-gpu -- --nocapture 2>&1 | tee gpu-tests.log
+          if grep -qE "skipping the .* test" gpu-tests.log; then
+            echo "No Vulkan adapter was available, so the end to end tests did not run."
+            exit 1
+          fi
       - name: Read the cores
         if: always()
         run: |

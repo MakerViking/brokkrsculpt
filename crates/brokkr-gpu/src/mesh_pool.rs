@@ -1117,6 +1117,8 @@ impl MeshPool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+
     use super::*;
 
     #[test]
@@ -1285,23 +1287,24 @@ mod tests {
     // per pair, which is the only way to reach the ceiling: the real pool is
     // 4.58 GB at full stretch.
 
-    /// The one `wgpu::Instance` every test in this binary opens its device from.
+    /// The one device every test in this binary uses, or `None` when this
+    /// machine has no adapter.
     ///
-    /// One, because several created and dropped at once segfault inside the
-    /// Vulkan loader on GitHub's Linux runner. `shared_instance` in
-    /// `tests/offscreen.rs` has the whole story.
-    fn shared_instance() -> &'static wgpu::Instance {
-        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
-        INSTANCE.get_or_init(|| wgpu::Instance::new(&wgpu::InstanceDescriptor::default()))
-    }
-
-    /// A device, or `None` when this machine has no adapter.
-    fn open_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = shared_instance();
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    /// One, because opening several at once segfaults inside the Vulkan loader
+    /// on GitHub's Linux runner. `shared_device` in `tests/offscreen.rs`
+    /// has the whole story.
+    fn shared_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        static SHARED: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+                let adapter = pollster::block_on(
+                    instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+                )
                 .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+            })
+            .clone()
     }
 
     /// A device, or `None` on a developer machine that has no adapter -- but a
@@ -1309,25 +1312,24 @@ mod tests {
     ///
     /// The rest of this repo handles the adapter-less case by printing
     /// "skipping the ... test" and returning, and CI catches a runner that
-    /// really has no adapter by running `tests/offscreen.rs` with `--nocapture`
-    /// and grepping that phrase out of the output. That guard covers exactly
-    /// one test binary. These two tests live in the LIB binary, which CI runs
-    /// as part of `cargo test --workspace` -- without `--nocapture`, so the
-    /// message is captured and thrown away, and nothing greps it either way.
-    /// Printing and returning here would therefore report `ok` having asserted
-    /// nothing, on the half of the increment (reserve-before-release) that
-    /// `tests/offscreen.rs` does not exercise at all: someone could put the
-    /// release back above the reserve, or collapse the bucket key back to the
-    /// bare coordinate, and the job would stay green.
+    /// really has no adapter by running this crate's tests with `--nocapture`
+    /// and grepping that phrase out of the output. That reaches these tests
+    /// too, but only in the one job that does it: the Windows and macOS jobs
+    /// run a plain `cargo test --workspace`, where the message is captured and
+    /// thrown away. Printing and returning here would therefore report `ok`
+    /// there having asserted nothing, on the half of the increment
+    /// (reserve-before-release) that `tests/offscreen.rs` does not exercise at
+    /// all: someone could put the release back above the reserve, or collapse
+    /// the bucket key back to the bare coordinate, and the job would stay
+    /// green.
     ///
     /// So the check is made by the test rather than by a grep in the workflow,
     /// which also means it holds however CI decides to invoke `cargo test`.
     /// `CI` is set to `true` by GitHub Actions for every step, and by every
-    /// other runner worth naming. The message is still printed, so widening the
-    /// workflow's grep to the lib binary would work too and would be belt and
-    /// braces rather than a duplicate.
+    /// other runner worth naming. The message is still printed, so the workflow's
+    /// grep sees it as well: belt and braces rather than a duplicate.
     fn device_or_skip(what: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
-        if let Some(device) = open_device() {
+        if let Some(device) = shared_device() {
             return Some(device);
         }
         eprintln!("no usable wgpu adapter, skipping the {what} test");
