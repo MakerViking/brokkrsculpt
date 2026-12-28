@@ -1285,9 +1285,19 @@ mod tests {
     // per pair, which is the only way to reach the ceiling: the real pool is
     // 4.58 GB at full stretch.
 
+    /// The one `wgpu::Instance` every test in this binary opens its device from.
+    ///
+    /// One, because several created and dropped at once segfault inside the
+    /// Vulkan loader on GitHub's Linux runner. `shared_instance` in
+    /// `tests/offscreen.rs` has the whole story.
+    fn shared_instance() -> &'static wgpu::Instance {
+        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+        INSTANCE.get_or_init(|| wgpu::Instance::new(&wgpu::InstanceDescriptor::default()))
+    }
+
     /// A device, or `None` when this machine has no adapter.
     fn open_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = shared_instance();
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .ok()?;

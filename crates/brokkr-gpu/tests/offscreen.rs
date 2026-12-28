@@ -59,6 +59,24 @@ struct Harness {
     view_projection: glam::Mat4,
 }
 
+/// The one `wgpu::Instance` every test in this binary opens its device from.
+///
+/// **One, because two at a time crash.** The test harness runs these tests on
+/// several threads, and each used to open an instance of its own and drop it
+/// moments later. On GitHub's Linux runner that killed the process with a
+/// segmentation fault inside the Vulkan loader in roughly two runs out of
+/// five, and never when the tests ran one at a time. Sharing the instance
+/// takes the loader out of the race and leaves the tests parallel; the device,
+/// which is what a test can dirty, is still each test's own.
+///
+/// `brokkr-gpu`'s pool tests and `brokkr-app`'s viewport tests keep a copy of
+/// this, because they are separate binaries and so separate processes. A new
+/// test that needs a device wants the shared one too, not `Instance::new`.
+fn shared_instance() -> &'static wgpu::Instance {
+    static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| wgpu::Instance::new(&wgpu::InstanceDescriptor::default()))
+}
+
 impl Harness {
     /// Returns `None` when the machine has no usable adapter, so the test can
     /// skip instead of failing for a reason that is not about this code.
@@ -67,7 +85,7 @@ impl Harness {
     }
 
     fn in_format(format: wgpu::TextureFormat) -> Option<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = shared_instance();
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .ok()?;

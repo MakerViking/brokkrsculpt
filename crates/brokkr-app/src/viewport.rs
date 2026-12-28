@@ -1406,6 +1406,16 @@ mod apply_tests {
     use super::*;
     use brokkr_core::Vertex;
 
+    /// The one `wgpu::Instance` every test in this binary opens its device from.
+    ///
+    /// One, because several created and dropped at once segfault inside the
+    /// Vulkan loader on GitHub's Linux runner. `shared_instance` in
+    /// `brokkr-gpu/tests/offscreen.rs` has the whole story.
+    fn shared_instance() -> &'static wgpu::Instance {
+        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+        INSTANCE.get_or_init(|| wgpu::Instance::new(&wgpu::InstanceDescriptor::default()))
+    }
+
     /// A device, or `None` on a machine with no adapter -- but a FAILURE on CI,
     /// where an adapter is always meant to be there.
     ///
@@ -1416,7 +1426,7 @@ mod apply_tests {
     /// `CI` is set to `true` by GitHub Actions for every step, and by every
     /// other runner worth naming.
     fn device_or_skip(what: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = shared_instance();
         let opened =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .ok()

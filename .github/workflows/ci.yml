@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Scratch branch, not for merge: catches the offscreen segfault in the act.
+# Scratch branch, not for merge: control against candidate fixes, same machine,
+# interleaved, with the crashing thread's top frames printed.
 name: CI
 on:
   workflow_dispatch:
@@ -10,37 +11,84 @@ jobs:
   stress:
     name: Stress ${{ matrix.n }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         n: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends gdb mesa-vulkan-drivers \
-            libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
-          lscpu | grep -E 'Model name|^CPU\(s\)|Flags' | sed 's/Flags.*avx512f.*/avx512: yes/; s/Flags.*/avx512: no/'
-      - run: cargo test -p brokkr-gpu --test offscreen --no-run
+            libx11-dev libxkbcommon-dev libwayland-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev
+          dpkg -l libvulkan1 mesa-vulkan-drivers gdb | tail -3
+          nproc
+          ls /usr/share/vulkan/icd.d
+      - name: Build the control and the fix
+        run: |
+          git worktree add /tmp/control a2bf0eb
+          for d in /tmp/control "$PWD"; do
+            (cd "$d" && cargo test -p brokkr-gpu --no-run && cargo test -p brokkr-app --no-run) 2>&1 | tee /tmp/build.log
+            tag=fixed; [ "$d" = /tmp/control ] && tag=control
+            path() { grep -F "Executable $1 (" /tmp/build.log | head -1 | sed "s|.*(\(.*\))|$d/\1|"; }
+            grep 'Executable' /tmp/build.log
+            sed -n '/brokkr_gpu-/p' /tmp/build.log | head -1 | sed "s|.*(\(.*\))|$d/\1|" > /tmp/$tag.pool
+            path 'tests/offscreen.rs' > /tmp/$tag.offscreen
+            path 'unittests src/main.rs' > /tmp/$tag.app
+            test -x "$(cat /tmp/$tag.pool)" && test -x "$(cat /tmp/$tag.offscreen)" && test -x "$(cat /tmp/$tag.app)" || exit 1
+          done
+          head /tmp/{control,fixed}.{offscreen,pool,app}
       - name: Loop
         run: |
           set +e
           ulimit -c unlimited
           sudo sysctl -w kernel.core_pattern=/tmp/core.%p
-          B=$(ls target/debug/deps/offscreen-* | grep -v '\.d$' | head -1)
+          mkdir -p /tmp/keep
+          LVP=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          run() { # label, binary, args...
+            local label=$1 bin=$2; shift 2
+            local s=$(date +%s)
+            "$bin" --nocapture "$@" > /tmp/out.log 2>&1
+            local code=$?
+            echo "RESULT $label exit=$code $(( $(date +%s) - s ))s $(grep -oE '[0-9]+ passed' /tmp/out.log | head -1)"
+            grep -m1 'skipping the' /tmp/out.log
+            for c in $(ls /tmp/core.* 2>/dev/null); do
+              if [ $(ls /tmp/keep | grep -c "^$label@") -lt 2 ]; then
+                echo "$bin" > /tmp/keep/$label@${c##*.}; sudo mv "$c" /tmp/kept.${c##*.}
+              else sudo rm -f "$c"; fi
+            done
+          }
           cd crates/brokkr-gpu
-          for i in $(seq 1 12); do
-            for mode in parallel serial; do
-              args=; [ $mode = serial ] && args=--test-threads=1
-              s=$(date +%s)
-              ../../$B --nocapture $args > /tmp/$mode-$i.log 2>&1
-              echo "RESULT $mode $i exit=$? $(( $(date +%s) - s ))s"
+          C=$(cat /tmp/control.offscreen); F=$(cat /tmp/fixed.offscreen)
+          for i in $(seq 1 25); do
+            run offscreen-fixed "$F"
+            if [ $((i % 5)) -lt 3 ]; then run offscreen-control "$C"; fi
+            if [ $((i % 5)) -ge 3 ]; then VK_DRIVER_FILES=$LVP run offscreen-lvponly "$C"; fi
+          done
+          for i in $(seq 1 40); do
+            for t in control fixed; do
+              run pool-$t "$(cat /tmp/$t.pool)" mesh_pool
+              run app-$t "$(cat /tmp/$t.app)" viewport::apply_tests
             done
           done
-          grep -hm1 'skipping the' /tmp/*.log
-          for c in $(ls /tmp/core.* 2>/dev/null | head -2); do
-            echo "=== $c"
-            sudo gdb -batch -ex bt -ex 'info threads' ../../$B $c 2>&1 | tail -70
+          exit 0
+      - name: Read the cores
+        if: always()
+        run: |
+          set +e
+          export DEBUGINFOD_URLS=https://debuginfod.ubuntu.com
+          sudo chmod a+r /tmp/kept.*
+          for k in $(ls /tmp/keep); do
+            c=/tmp/kept.${k##*@}; b=$(cat /tmp/keep/$k)
+            echo "=== CORE $k"
+            timeout 400 gdb -batch -iex 'set debuginfod enabled on' -ex 'set width 0' -ex 'echo --CRASHED--\n' -ex 'bt 30' \
+              -ex 'x/6i $pc-12' -ex 'info registers' -ex 'echo --ALL--\n' -ex 'thread apply all bt 16' "$b" "$c" > /tmp/bt.log 2>&1
+            sed -n '/^--CRASHED--/,/^--ALL--/p' /tmp/bt.log | cut -c1-400
+            echo "--- other threads inside the loader, a driver or the dynamic linker"
+            awk 'BEGIN{RS=""; } /^\nThread|^Thread/ && /libvulkan|vk_icd|loader|ld-linux|dl_open|dlclose/ {print $0 "\n"}' /tmp/bt.log | cut -c1-260 | head -150
           done
           exit 0
