@@ -100,8 +100,9 @@ fn main() -> iced::Result {
     // the commit is also the AGPL corresponding-source answer.
     if std::env::args().any(|argument| argument == "--version") {
         // Formatted in `update::version_report` rather than here, so it can be
-        // unit tested: this crate is binary-only, so nothing in `main.rs` is
-        // reachable from a test, and CI greps this exact output for the build
+        // unit tested: `main` itself cannot be called from a test, since it
+        // reads the real arguments and ends by running the window, and CI
+        // greps this exact output for the build
         // ordinal. A reworded line would break the release pipeline silently.
         print!("{}", update::version_report());
         return Ok(());
@@ -158,7 +159,21 @@ fn main() -> iced::Result {
     // the scale in between is all that takes. iced boots through any closure
     // that returns the state (`iced-0.14.0/src/application.rs:540-548`), so
     // the value can simply be carried in.
-    let scale = interface::load();
+    application(interface::load()).run()
+}
+
+/// The application as iced will run it, with every setting given, and not yet
+/// running.
+///
+/// Its own function so that a test can ask iced what the window will be opened
+/// with, which is the only way to see what the builder calls below add up to:
+/// each of them returns a new builder and none of them says what it replaced.
+/// Building it starts nothing -- the boot closure is not called until `run`.
+fn application(
+    scale: interface::Scale,
+) -> iced::Application<
+    impl iced::Program<State = Brokkr, Message = message::Message, Theme = iced::Theme>,
+> {
     let (size, maximized) = interface::launch_window(scale);
 
     iced::application(move || Brokkr::new(scale), Brokkr::update, Brokkr::view)
@@ -171,25 +186,82 @@ fn main() -> iced::Result {
         .scale_factor(Brokkr::scale_factor)
         .default_font(theme::FONT)
         .antialiasing(true)
-        // The close button must not end the process on its own: unsaved work
-        // needs a prompt first. `Brokkr::subscription` picks the request up as
-        // `Message::CloseRequested` and is the only thing that closes the
-        // window from here on, so the two must be changed together.
-        .exit_on_close_request(false)
-        // No compositor title bar: the application draws its own, the way
-        // SindriCAD does, so there is one bar instead of two. `panel.rs`'s
-        // `header` carries the move, maximise, minimise and close that the
-        // decoration would have provided.
-        //
-        // The size is iced's default divided by the interface scale, because
-        // iced multiplies it back before asking for the window
-        // (`iced_winit-0.14.0/src/conversion.rs:39-42`): the window opens the
-        // size it always has, and above 100% it opens maximised as well.
+        // **Every window setting goes in this one literal, and no builder call
+        // that sets one field of it may appear anywhere in this chain.**
+        // `.window` replaces the whole struct
+        // (`iced-0.14.0/src/application.rs:253-255`), so a per-field call
+        // such as `.exit_on_close_request`, `.window_size` or `.centered`
+        // made BEFORE it is silently undone, and one made after it silently
+        // undoes a field set here. That is exactly how Alt+F4 and the
+        // taskbar's close came to quit with unsaved work: the
+        // `.exit_on_close_request(false)` above this call was reset to the
+        // default of `true` by it, from the day the title bar was merged
+        // (2026-08-22) until 2026-12-11, and the only close that still asked
+        // was the title bar's own button, which never goes through iced's
+        // check.
         .window(iced::window::Settings {
+            // The close request must not end the process on its own: unsaved
+            // work needs a prompt first. With this `true`, iced closes the
+            // window itself and never tells the application
+            // (`iced_winit-0.14.0/src/lib.rs:1084-1104`). With it `false`, the
+            // request arrives through `Brokkr::subscription` as
+            // `Message::CloseRequested`, and the application is the only
+            // thing that closes the window -- so this field and that
+            // subscription must be changed together, or the window either
+            // closes without asking or cannot be closed at all.
+            exit_on_close_request: false,
+            // No compositor title bar: the application draws its own, the
+            // way SindriCAD does, so there is one bar instead of two.
+            // `panel.rs`'s `header` carries the move, maximise, minimise and
+            // close that the decoration would have provided.
             decorations: false,
+            // The size is iced's default divided by the interface scale,
+            // because iced multiplies it back before asking for the window
+            // (`iced_winit-0.14.0/src/conversion.rs:39-42`): the window opens
+            // the size it always has, and above 100% it opens maximised as
+            // well.
             size,
             maximized,
             ..Default::default()
         })
-        .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **A request to close the window reaches the application, and does not
+    /// close it.**
+    ///
+    /// Asked of the settings iced will open the window with, read back out
+    /// of the finished builder through `Program::window`, and not of any one
+    /// call on the way: the calls replace one another, and the question is
+    /// what is left once they have all run. Before 2026-12-11 this failed:
+    /// `.exit_on_close_request(false)` was called, and then undone by the
+    /// `.window` after it.
+    ///
+    /// The rest of what the literal sets is asked too, because moving one
+    /// field back out into a builder call is the same mistake the other way
+    /// round. Both scales, because the second is the one that maximises.
+    #[test]
+    fn the_window_hands_a_close_request_to_the_application_instead_of_closing() {
+        for scale in [
+            interface::Scale::DEFAULT,
+            interface::Scale::DEFAULT
+                .stepped(interface::ScaleStep::Larger)
+                .expect("a step above the default"),
+        ] {
+            let window = iced::Program::window(&application(scale))
+                .expect("an application, unlike a daemon, opens a window");
+            assert!(
+                !window.exit_on_close_request,
+                "at {scale} iced closes the window on Alt+F4 or the taskbar's close by itself, so \
+                 the unsaved-work prompt is never asked"
+            );
+            let (size, maximized) = interface::launch_window(scale);
+            assert!(!window.decorations, "at {scale} the compositor draws a second title bar");
+            assert_eq!(window.size, size, "at {scale} the launch size was lost");
+            assert_eq!(window.maximized, maximized, "at {scale} the launch maximise was lost");
+        }
+    }
 }

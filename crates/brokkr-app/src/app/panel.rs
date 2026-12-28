@@ -192,25 +192,41 @@ impl Brokkr {
         .spacing(theme::S3)
         .padding(theme::S3);
 
-        // **Above everything**, and it is the only card that can be. It is
-        // raised at startup before any other state can ask for a card, and
-        // reopened only from the Help menu, so nothing it could cover is
-        // waiting on an answer. Ranking it lower would let the unsaved-work
-        // prompt draw over a screen that has not been dismissed yet.
-        if self.welcome {
-            return stack![body, self.welcome_card(), self.resize_frame()].into();
-        }
-
-        // The unsaved-work prompt outranks an open menu: it is modal, and a
-        // menu drawn over it would be reachable while the prompt is not.
+        // **The unsaved-work prompt is above everything, the welcome screen
+        // included, and it is the only card that may be.** It is the one card
+        // whose answer can end the process, and it is the one question that
+        // can arrive over anything: a request to close comes from the window
+        // manager -- Alt+F4, the taskbar -- and not from a control any card
+        // guards, so it can find any card up. Drawn under one, it is raised,
+        // invisible and unanswerable, and Alt+F4 appears to do nothing.
+        //
+        // That was the welcome screen's case, which ranked first until
+        // 2026-12-11 on the argument that nothing it covers is waiting on an
+        // answer. True of everything the screen's own buttons raise, because
+        // each dismisses it first (`dismisses_the_welcome`), and not of a
+        // request to close, which it cannot see coming. Ranking the prompt
+        // first was chosen over dismissing the screen on a close request
+        // because Cancel then means nothing happened: the screen is still
+        // there afterwards, as every other card is. Escape follows the same
+        // order (`Brokkr::on_key`). It also outranks an open menu: it is
+        // modal, and a menu drawn over it would be reachable while the prompt
+        // is not.
         if let Some(pending) = &self.confirm {
             return stack![body, self.confirm_card(pending), self.resize_frame()].into();
         }
 
-        // Same reasoning, one rank down: a delete asks about one body where the
-        // prompt above asks about the whole document, so losing the document
-        // outranks it. It cannot in practice be up at the same time as either
-        // of the two below, but the ordering is stated rather than assumed.
+        // **Above every other card.** It is raised at startup before any other
+        // state can ask for a card, and reopened only from the Help menu, so
+        // nothing it could cover is waiting on an answer.
+        if self.welcome {
+            return stack![body, self.welcome_card(), self.resize_frame()].into();
+        }
+
+        // Below the unsaved-work prompt by the same reasoning: a delete asks
+        // about one body where that prompt asks about the whole document, so
+        // losing the document outranks it. It cannot in practice be up at the
+        // same time as either of the two below, but the ordering is stated
+        // rather than assumed.
         if let Some(pending) = &self.pending_delete {
             return stack![body, self.delete_card(pending), self.resize_frame()].into();
         }
@@ -5869,5 +5885,328 @@ mod tests {
             close_to((left + right) / 2.0, (from + to) / 2.0),
             "the offer is not half way between the tick and Close: {offer:?}"
         );
+    }
+
+    /// **After a request to close, the unsaved-work prompt is the card on top,
+    /// whatever was up when the request came, and its answers can be pressed.**
+    ///
+    /// A close request is the one question that can arrive over anything: it
+    /// comes from the window manager -- Alt+F4, the taskbar -- and not from
+    /// any control the cards guard, so it can find any card up, a menu open,
+    /// a rename in its field or a button held. Each of those is raised here
+    /// over a document with something to lose, the request is sent, and the
+    /// window's real tree is then laid out and pressed: "Unsaved changes" has
+    /// to be drawn exactly once, and a press and release on Cancel has to
+    /// publish Cancel. Setting `confirm` is not the claim -- the welcome
+    /// screen's case set it too, and drew the welcome screen instead.
+    ///
+    /// Then the prompt is cancelled, by its button and again by Escape, and
+    /// what was up before has to be what is left: a card is still there, with
+    /// what was typed into it, because cancelling a quit means nothing
+    /// happened. The menus are the exception and are closed by the prompt on
+    /// purpose, see `Brokkr::guard`. A rename is committed by the request,
+    /// as by anything that is not typing (`keeps_the_rename_open`), so its
+    /// field is gone before the prompt is drawn. A held button is left held,
+    /// which is how the gesture under the prompt goes on after Cancel
+    /// (`a_scale_change_under_a_card_ends_a_cut_drawn_in_the_old_scale`).
+    ///
+    /// And the control, which is the other half of the fix: with nothing to
+    /// lose, the same request under the same states raises nothing, and the
+    /// window closes at once.
+    #[test]
+    fn a_close_request_puts_the_unsaved_work_prompt_over_whatever_is_up() {
+        use crate::app::{CubeMenu, PendingAction};
+
+        const VIEWPORT: iced::Vector = iced::Vector { x: 800.0, y: 600.0 };
+        const TYPED: &str = "the text is too small to read";
+
+        fn two_bodies_with_the_upper_one_selected(app: &mut Brokkr) {
+            update(app, Message::PrimitiveAdded(brokkr_core::PrimitiveKind::Cube));
+            let upper = app.doc.nodes()[0].id;
+            update(app, Message::BodySelected(upper));
+        }
+        fn pressed(app: &mut Brokkr, button: PointerButton) {
+            app.on_pointer(PointerEvent::Pressed {
+                button,
+                position: VIEWPORT * 0.5,
+                size: VIEWPORT,
+            });
+        }
+        fn escape(app: &mut Brokkr) {
+            let escape = iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape);
+            update(
+                app,
+                Message::KeyPressed {
+                    key: escape.clone(),
+                    modified_key: escape,
+                    modifiers: iced::keyboard::Modifiers::empty(),
+                },
+            );
+        }
+
+        // What raises it, whether it was raised, and what has to be left once
+        // the prompt has been cancelled.
+        type State = (&'static str, fn(&mut Brokkr), fn(&Brokkr) -> bool, fn(&Brokkr) -> bool);
+        let states: [State; 12] = [
+            ("the welcome screen", |app| app.welcome = true, |app| app.welcome, |app| app.welcome),
+            (
+                "the delete prompt",
+                |app| {
+                    two_bodies_with_the_upper_one_selected(app);
+                    app.delete_prompt_bytes = 0;
+                    update(app, Message::BodyDeleted);
+                },
+                |app| app.pending_delete.is_some(),
+                |app| app.pending_delete.is_some(),
+            ),
+            (
+                "the merge prompt",
+                |app| {
+                    two_bodies_with_the_upper_one_selected(app);
+                    app.merge_prompt_bytes = 0;
+                    update(app, Message::BodyMergedDown);
+                },
+                |app| app.pending_merge.is_some(),
+                |app| app.pending_merge.is_some(),
+            ),
+            (
+                "the split preview",
+                |app| {
+                    two_bodies_with_the_upper_one_selected(app);
+                    update(app, Message::BodyMergedDown);
+                    update(app, Message::BodySplit);
+                },
+                |app| app.pending_split.is_some(),
+                |app| app.pending_split.is_some(),
+            ),
+            (
+                "the bug report, with a description typed",
+                |app| {
+                    update(app, Message::BugReportOpened);
+                    if let Some(draft) = &mut app.bug_report {
+                        draft.description = text_editor::Content::with_text(TYPED);
+                    }
+                },
+                |app| app.bug_report.is_some(),
+                |app| app.bug_report.as_ref().is_some_and(|d| d.description.text().contains(TYPED)),
+            ),
+            (
+                "the orientation prompt",
+                |app| app.orient_prompt = Some(brokkr_core::Facing::Back),
+                |app| app.orient_prompt.is_some(),
+                |app| app.orient_prompt.is_some(),
+            ),
+            (
+                "the File menu",
+                |app| update(app, Message::TopMenuToggled(TopMenu::File)),
+                |app| app.top_menu == Some(TopMenu::File),
+                |app| app.top_menu.is_none(),
+            ),
+            (
+                "the Help menu",
+                |app| update(app, Message::TopMenuToggled(TopMenu::Help)),
+                |app| app.top_menu == Some(TopMenu::Help),
+                |app| app.top_menu.is_none(),
+            ),
+            (
+                "the tool menu",
+                |app| {
+                    pressed(app, PointerButton::Right);
+                    app.on_pointer(PointerEvent::Released { button: PointerButton::Right });
+                },
+                |app| app.menu.is_some(),
+                |app| app.menu.is_none(),
+            ),
+            (
+                "the navigation cube's menu",
+                |app| {
+                    app.cube_menu = Some(CubeMenu {
+                        at: Vec2::new(700.0, 80.0),
+                        facing: brokkr_core::Facing::Front,
+                    });
+                },
+                |app| app.cube_menu.is_some(),
+                |app| app.cube_menu.is_none(),
+            ),
+            (
+                // Begun and not edited, so that committing it changes nothing
+                // and the clean pass below stays clean.
+                "a rename in its field",
+                |app| {
+                    let id = app.doc.nodes()[0].id;
+                    update(app, Message::BodyRenameBegan(id));
+                },
+                |app| app.renaming.is_some(),
+                |app| app.renaming.is_none(),
+            ),
+            (
+                "a stroke with the button still held",
+                |app| pressed(app, PointerButton::Left),
+                |app| app.drag.is_some(),
+                |app| app.drag.is_some(),
+            ),
+        ];
+
+        let window = Size::new(1024.0, 768.0);
+        for (what, raise, raised, after) in states {
+            for answer_by_escape in [false, true] {
+                let mut app = app();
+                raise(&mut app);
+                assert!(raised(&app), "the fixture did not raise {what}: {}", app.status);
+                app.unsaved = true;
+
+                let id = iced::window::Id::unique();
+                update(&mut app, Message::CloseRequested(id));
+                assert_eq!(app.confirm, Some(PendingAction::Quit(id)), "under {what}");
+
+                let mut view = app.view();
+                let (_, found) = laid_out(&mut view, window);
+                found.text("Unsaved changes");
+                let cancel = centre(found.text("Cancel"));
+                let replies = sent(&mut view, window, &[(PRESS, cancel), (RELEASE, cancel)]);
+                let answered = replies
+                    .iter()
+                    .flat_map(|(published, _)| published)
+                    .any(|m| matches!(m, Message::ConfirmAnswered(ConfirmChoice::Cancel)));
+                assert!(answered, "under {what} a press on Cancel did not reach it: {replies:?}");
+                drop(view);
+
+                if answer_by_escape {
+                    escape(&mut app);
+                } else {
+                    update(&mut app, Message::ConfirmAnswered(ConfirmChoice::Cancel));
+                }
+                let how = if answer_by_escape { "Escape" } else { "Cancel" };
+                assert!(app.confirm.is_none(), "under {what} {how} did not cancel the prompt");
+                assert!(after(&app), "under {what} {how} left the wrong thing behind");
+                assert!(app.unsaved, "under {what} {how} lost the work it was asking about");
+            }
+
+            // The control: nothing to lose, so nothing to ask.
+            let mut app = app();
+            raise(&mut app);
+            app.unsaved = false;
+            update(&mut app, Message::CloseRequested(iced::window::Id::unique()));
+            assert!(app.confirm.is_none(), "under {what} a clean document was asked about");
+        }
+    }
+
+    /// **The welcome screen's "Install build N and restart" asks about unsaved
+    /// work over the screen itself, and the question can be answered.**
+    ///
+    /// The second way the prompt can arrive while the welcome screen is up,
+    /// and unlike a request to close it comes from one of the screen's own
+    /// buttons. Every other button on the screen dismisses it first
+    /// (`dismisses_the_welcome`); this one does not, and should not, because
+    /// Cancel has to leave the offer where the user found it. So the restart
+    /// raises `guard(PendingAction::Restart)` with the screen still up, and
+    /// until 2026-12-11 that drew the prompt UNDER the screen, which ranked
+    /// first: raised, invisible, unanswerable, and the button appeared to do
+    /// nothing. It is the new order in `view` -- the prompt above every card,
+    /// this one included -- that makes it visible, and nothing else pinned
+    /// that for this button; the layering test above raises the prompt with
+    /// a close request only.
+    ///
+    /// So the screen's real tree is laid out and its button pressed, which
+    /// has to publish the install; the message that press resolves to is
+    /// sent, since its `window::latest` cannot run without a window; and the
+    /// window's tree is then laid out again, where "Unsaved changes" has to
+    /// be drawn once, saying what it is about, with Cancel pressable. The
+    /// screen's own button must not be drawn beside it. Cancelled, by its
+    /// button and again by Escape, the screen is back, the work is still
+    /// unsaved and no install was started.
+    ///
+    /// Checked against the old order by putting the welcome screen back
+    /// above the prompt in `view`: "Unsaved changes" is then drawn 0 times.
+    #[test]
+    fn the_welcome_screens_install_and_restart_asks_over_the_screen_and_can_be_cancelled() {
+        use crate::app::PendingAction;
+
+        const INSTALL: &str = "Install build 1044 and restart";
+        // Tall enough that the whole of the screen's foot is in view, as in
+        // `a_build_on_offer_takes_nothing_from_close`, so the press reaches
+        // the button and not a scrollable around it.
+        let window = Size::new(1024.0, 1600.0);
+
+        for answer_by_escape in [false, true] {
+            let mut app = app();
+            app.welcome = true;
+            app.offer = Some(crate::update::Offer {
+                build: 1044,
+                running: 1043,
+                known_bad: false,
+                requires_reinstall: false,
+                payload: None,
+                seq: 1,
+                key_epoch: 0,
+            });
+            app.downloaded_update = Some(std::path::PathBuf::from("/tmp/does-not-matter"));
+            app.unsaved = true;
+
+            let mut view = app.view();
+            let (_, found) = laid_out(&mut view, window);
+            let install = centre(found.text(INSTALL));
+            let replies = sent(&mut view, window, &[(PRESS, install), (RELEASE, install)]);
+            let pressed = replies
+                .iter()
+                .flat_map(|(published, _)| published)
+                .any(|m| matches!(m, Message::UpdateInstallPressed));
+            assert!(
+                pressed,
+                "the screen's install button did not publish the install: {replies:?}"
+            );
+            drop(view);
+
+            let id = iced::window::Id::unique();
+            update(&mut app, Message::UpdateInstallPressed);
+            update(&mut app, Message::UpdateInstallRequested(id));
+            assert_eq!(app.confirm, Some(PendingAction::Restart(id)), "no prompt was raised");
+            assert!(app.welcome, "the install dismissed the welcome screen it was pressed on");
+            assert!(!app.installing_update, "the install started before the user had answered");
+
+            let mut view = app.view();
+            let (_, found) = laid_out(&mut view, window);
+            found.text("Unsaved changes");
+            assert!(
+                found
+                    .texts
+                    .iter()
+                    .any(|(text, _)| text.starts_with("Restarting into the new build")),
+                "the prompt does not say it is about the restart: {:?}",
+                found.texts
+            );
+            assert!(
+                !found.texts.iter().any(|(text, _)| text == INSTALL),
+                "the welcome screen is drawn with the prompt up, so the prompt is not the card on top"
+            );
+            let cancel = centre(found.text("Cancel"));
+            let replies = sent(&mut view, window, &[(PRESS, cancel), (RELEASE, cancel)]);
+            let answered = replies
+                .iter()
+                .flat_map(|(published, _)| published)
+                .any(|m| matches!(m, Message::ConfirmAnswered(ConfirmChoice::Cancel)));
+            assert!(answered, "a press on Cancel did not reach it: {replies:?}");
+            drop(view);
+
+            let how = if answer_by_escape { "Escape" } else { "Cancel" };
+            if answer_by_escape {
+                let escape = iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape);
+                update(
+                    &mut app,
+                    Message::KeyPressed {
+                        key: escape.clone(),
+                        modified_key: escape,
+                        modifiers: iced::keyboard::Modifiers::empty(),
+                    },
+                );
+            } else {
+                update(&mut app, Message::ConfirmAnswered(ConfirmChoice::Cancel));
+            }
+            assert!(app.confirm.is_none(), "{how} did not cancel the prompt");
+            assert!(app.welcome, "{how} took the welcome screen away with the prompt");
+            assert!(app.unsaved, "{how} lost the work it was asking about");
+            assert!(!app.installing_update, "{how} started the install");
+            assert!(app.downloaded_update.is_some(), "{how} threw the downloaded build away");
+        }
     }
 }

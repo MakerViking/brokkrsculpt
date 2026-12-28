@@ -23,6 +23,21 @@ before it, see the
 
 ## Unreleased
 
+### Fixed: Alt+F4 and the taskbar's close quit without asking about unsaved work
+
+Closing the window any way other than the close button in BrokkrSculpt's own
+title bar -- Alt+F4, closing it from the taskbar or the window list -- ended
+the application at once, and anything not yet saved was gone with it. Every
+build since the first public one did this. Those closes now ask the same
+question the title bar's button always did: save, discard or cancel. With
+nothing unsaved the window still closes straight away.
+
+The question is asked over whatever else is open at the time -- the welcome
+screen, a bug report you are writing, the delete, merge or split questions,
+or a menu -- and Cancel puts you back where you were, with the welcome
+screen or the half-written report still there. A menu that was open is
+closed.
+
 ### Fixed: models tore apart in the macOS viewport
 
 On a Mac, a model of more than about 65,000 vertices -- which is nearly every

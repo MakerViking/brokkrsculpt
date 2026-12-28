@@ -1749,10 +1749,18 @@ fn keeps_the_gizmo_armed(message: &Message) -> bool {
 ///
 /// **It is a starting point, not a mode.** Pressing New sculpt has answered the
 /// question the screen was asking -- which is why SindriCAD's buttons call
-/// `close()` before their action rather than after. It is not only tidiness:
-/// the welcome card ranks above every other card, so leaving it up draws the
-/// unsaved-work prompt that `New sculpt` raises UNDERNEATH it, raised,
-/// unanswerable and invisible.
+/// `close()` before their action rather than after. It was not only tidiness
+/// when it was written: the welcome card ranked above every other card then,
+/// so leaving it up drew the unsaved-work prompt that `New sculpt` raises
+/// UNDERNEATH it, raised, unanswerable and invisible. The prompt now ranks
+/// above the welcome card (see `view`), because a request to close can raise
+/// it without any button here being pressed -- so that is no longer the
+/// reason, and the first one is still enough: a screen whose question has
+/// been answered should not come back when the prompt is cancelled.
+///
+/// **A request to close is deliberately not on this list.** It is not one of
+/// the screen's controls and does not answer its question; cancelling the
+/// quit has to leave the screen where it was.
 ///
 /// **Asked as "what closes it" and NOT as "what keeps it open", which is the
 /// opposite of the gizmo's guard beside it.** That one denies by default
@@ -1879,8 +1887,9 @@ impl Brokkr {
         // test outcome that varies by machine.
         //
         // Set last, so it opens over a document that is already whole: it ranks
-        // above every other card, and anything raised during construction would
-        // be drawn underneath it and be unreachable.
+        // above every card but the unsaved-work prompt, and anything else
+        // raised during construction would be drawn underneath it and be
+        // unreachable.
         app.welcome_on_startup = crate::welcome::on_startup();
         app.welcome = app.welcome_on_startup;
         // Read here for the same reason the welcome flag is: `with_devices` is
@@ -2309,10 +2318,14 @@ impl Brokkr {
             // Drives the frame rate readout and keeps the viewport presenting
             // while a stroke is in flight.
             iced::window::frames().map(|_| Message::Frame),
-            // The window manager's close button. `main` sets
-            // `exit_on_close_request(false)`, so this is the ONLY thing that
-            // ends the application -- if this subscription is ever dropped the
-            // window becomes unclosable.
+            // Every close the window manager asks for: Alt+F4, the taskbar,
+            // a session ending. `main` sets `exit_on_close_request: false`
+            // inside its window settings, so this is the ONLY thing that ends
+            // the application -- if this subscription is ever dropped the
+            // window becomes unclosable. (It said "sets
+            // `exit_on_close_request(false)`" until 2026-12-11, and that
+            // builder call was being undone by the `.window` after it, so
+            // until then this never fired: see `main::application`.)
             iced::window::close_requests().map(Message::CloseRequested),
             // Keyboard shortcuts, on events the widget tree IGNORED. They
             // lived in the shader widget for a year, captured window-wide,
@@ -2519,9 +2532,15 @@ impl Brokkr {
     fn guard(&mut self, action: PendingAction) -> Task<Message> {
         if self.would_lose_work(&action) {
             // The prompt is about to draw over the viewport, and a menu left
-            // open would sit on top of it.
+            // open would sit on top of it. All three menus, the navigation
+            // cube's included: a request to close reaches here from the
+            // window manager with any of them open, and one left open behind
+            // the scrim is still standing, pointing at nothing, after Cancel
+            // -- the cube's was, until 2026-12-11. A menu is a gesture in
+            // progress rather than a question, so closing it loses nothing.
             self.top_menu = None;
             self.menu = None;
+            self.cube_menu = None;
             self.confirm = Some(action);
             return Task::none();
         }
@@ -8918,7 +8937,16 @@ impl Brokkr {
                 // go on Escape: it holds nothing the user typed, so there is
                 // nothing to lose by dismissing it, and a modal with no
                 // keyboard exit is the one thing worse than no modal.
-                if self.welcome {
+                //
+                // **Unless the unsaved-work prompt is up over it.** A request
+                // to close can raise the prompt while the screen is up, and
+                // the prompt is then the card drawn on top (see `view`).
+                // Escape answers the card the user can see: dismissing the
+                // screen hidden under the prompt would spend the press on
+                // nothing visible and leave the prompt standing, so that one
+                // falls through to `MenuClosed`, which cancels the prompt and
+                // leaves the screen where it was.
+                if self.welcome && self.confirm.is_none() {
                     self.welcome = false;
                     return Task::none();
                 }
@@ -10650,13 +10678,17 @@ impl Brokkr {
             Message::WindowMinimise => {
                 return iced::window::latest().and_then(|id| iced::window::minimize(id, true));
             }
-            // Routed through CloseRequested rather than closing directly, so
-            // the unsaved-work prompt is the same one the compositor's close
-            // button used to reach.
+            // Not the title bar but the resize frame round the window, which
+            // the compositor is no longer drawing either; see `resize_frame`.
             Message::ResizeStarted(direction) => {
                 return iced::window::latest()
                     .and_then(move |id| iced::window::drag_resize(id, direction));
             }
+            // Routed through CloseRequested rather than closing directly, so
+            // the unsaved-work prompt is the same one Alt+F4 and the taskbar's
+            // close reach. (This comment sat above `ResizeStarted` from the
+            // day that arm was inserted between it and this one until
+            // 2026-12-11.)
             Message::WindowClose => {
                 return iced::window::latest()
                     .and_then(|id| Task::done(Message::CloseRequested(id)));
@@ -11962,10 +11994,14 @@ mod tests {
     /// **An action from the welcome screen dismisses it.**
     ///
     /// It is a starting point and not a mode: pressing New sculpt has answered
-    /// the question the screen was asking. And because the welcome card ranks
-    /// above every other card, leaving it up draws the unsaved-work prompt that
+    /// the question the screen was asking. And when the welcome card ranked
+    /// above every other card, leaving it up drew the unsaved-work prompt that
     /// `New sculpt` raises UNDERNEATH it -- raised, unanswerable and invisible.
     /// Seen exactly that way in the running application before this landed.
+    /// The prompt now ranks above the screen, so that half no longer needs
+    /// this; the first half still does, and a request to close, which is not
+    /// one of the screen's actions, must leave it up (see
+    /// `panel::tests::a_close_request_puts_the_unsaved_work_prompt_over_whatever_is_up`).
     #[test]
     fn an_action_from_the_welcome_screen_dismisses_it_so_its_prompt_is_reachable() {
         let mut app = app_with_unsaved_work();
