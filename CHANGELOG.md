@@ -23,6 +23,53 @@ before it, see the
 
 ## Unreleased
 
+### Fixed: Clay piled up and Pinch spread
+
+**Clay no longer runs away.** Each stamp of Clay built toward a plane held a
+third of the brush radius off the surface, and the next stamp re-placed that
+plane from the surface the last one had just raised, so a stroke climbed its
+own work. Near the top of the strength slider a single pass could rise several
+millimetres and leave the model altogether. Clay now builds no further per
+stamp than Draw would, so a pass rises with strength steadily, the way Draw's
+does.
+
+To keep the brush feeling the same for anyone who never touches the slider,
+**Clay's default strength is now 0.65** (it was 0.15, shared with the other
+brushes). A pass at the default still lays about 0.6 mm on the default
+document's 30 mm sphere with a 3 mm brush, as before; the top of the slider
+now lays about 0.7 mm instead of running off. If you are used to turning Clay
+to a particular number, the same number now builds much less than it used to.
+
+One limit remains: with a wide brush on a curved surface, a pass of Clay still
+lays noticeably more than Draw at the same strength. It is far tamer than
+before, but not yet the same.
+
+**A saved strength now belongs to Draw.** A project file and each timeline key
+keep one brush strength. That used to be whichever brush was active, and
+opening the file or going to the key put the number into whichever brush was
+active then, even the mask. While Draw and Clay both started at 0.15 nobody
+could tell the two apart. With Clay at
+0.65 it would have left Draw four times too strong after opening a file saved
+on Clay, or Clay four times too weak after opening one saved on Draw. The
+saved number is now always Draw's, and opening a file or going to a key
+changes only Draw's strength, whatever brush is active. Other brushes' strengths
+are still not saved; they start at their defaults each launch, as before. Files
+stay the same layout, so older builds open them as they always have.
+
+**Pinch now gathers instead of spreading.** It had its direction backwards:
+stroking along a ridge made the ridge wider with every pass, and inverting it
+narrowed it. Pinch now gathers material toward the line you are stroking, so a
+ridge drawn along gets narrower and keeps its height, a crease gets sharper,
+and nothing is ever carried across the line. Inverted, it spreads them. With
+symmetry on, the mirrored stroke pinches its mirrored ridge just as hard.
+
+Pinch also stops short of the line by one voxel on each side. Gathering right
+up to it squeezed a ridge's crest thinner than the model's voxels can hold,
+and after a few passes the crest broke up into a beaded, dotted line wherever
+the stroke ran at an angle to the grid, which on a curved model is
+everywhere. The crest now stays level along the stroke. The price is that a
+ridge stops narrowing at about two voxels across.
+
 ### Fixed: models tore apart in the macOS viewport
 
 On a Mac, a model of more than about 65,000 vertices -- which is nearly every
