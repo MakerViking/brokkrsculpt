@@ -9,9 +9,21 @@
 //! look should not. Every widget is built from the values here. Do not
 //! hand tune a colour at a call site: change the token.
 
-// The full SindriCAD token set is mirrored here on purpose, so a new widget
-// reaches for an existing token instead of inventing a colour. Tokens with no
-// consumer yet are not dead code, they are the palette.
+// SindriCAD's tokens are mirrored here on purpose, so a new widget reaches for
+// an existing token instead of inventing a colour. Tokens with no consumer yet
+// are not dead code, they are the palette.
+//
+// **Not the full set, and not all of it identical.** This used to say the full
+// set was here, and it never was. SindriCAD's `--panel-lo`, `--line-hover`,
+// `--swatch-line`, `--accent-tint-2`, `--accent-glow`, `--ok-text`,
+// `--ok-strong`, `--ok-line`, `--flag-conflict`, `--danger-action`,
+// `--danger-action-hot` and `--r-pill` have no counterpart below, and neither
+// do its shadows, its motion timings or its font stacks. One value differs:
+// [`ERROR_TINT`] is 0.22 alpha where `--error-tint` is 0.14. Every other colour
+// that names a SindriCAD token matches it byte for byte; the mask and axis
+// colours name none, and are this application's own. A token that is wanted
+// and is not here is one to copy across from `src/styles.css`, not one to
+// invent.
 #![allow(dead_code)]
 
 use iced::{Color, Font, Padding};
@@ -54,6 +66,19 @@ pub const TEXT: Color = rgb(0xe6, 0xe8, 0xec);
 /// `--text-dim`, secondary and labels.
 pub const TEXT_DIM: Color = rgb(0x9a, 0xa3, 0xaf);
 /// `--text-mute`, tertiary and hints.
+///
+/// **Never a sentence somebody has to read to decide something.** It is under
+/// the 4.5:1 a line of text needs on every surface in this file: 3.67:1 on
+/// [`PANEL`] and 3.41:1 on [`PANEL_2`], where the cards are. And nearly all the
+/// text in this application is 10 or 11 px, where it reads fainter still (see
+/// the note on typography below). So what a delete, merge or split will cost,
+/// what an imported model's orientation was guessed from, and what a bug
+/// report will send and to whom are all [`TEXT_DIM`], at 6.46:1 on a card; so
+/// is every menu entry at rest (see [`menu_item`]), with this kept for one that
+/// is disabled.
+///
+/// The value is SindriCAD's and both applications share it, which is why the
+/// fix for faint text was in where this is used, and not in what it is.
 pub const TEXT_MUTE: Color = rgb(0x6b, 0x72, 0x80);
 
 // Accent and status.
@@ -76,6 +101,10 @@ pub const ERROR: Color = rgb(0xff, 0x5c, 0x5c);
 /// A wash rather than a fill, because the icon on top of it is drawn at a fixed
 /// colour and cannot lighten to stay legible the way text does — see
 /// `icon.rs`'s header.
+///
+/// **Not SindriCAD's value.** Its `--error-tint` is 0.14 alpha; this has been
+/// 0.22 since it was introduced, and nothing records why. It is the one colour
+/// in this file that differs from its namesake.
 pub const ERROR_TINT: Color = rgba(0xff, 0x5c, 0x5c, 0.22);
 
 /// The mask's cool blue: the brush ring while protection is being painted, and
@@ -184,8 +213,20 @@ pub const S5: f32 = 16.0;
 pub const S6: f32 = 20.0;
 
 // Typography. SindriCAD sets Inter at 13px with a 10px uppercase caption. Inter
-// is not bundled, so the request falls back to whatever the system provides,
-// which is the same thing the web build does.
+// is not bundled, so the request falls back to whatever the system provides:
+// Segoe UI on a Windows machine without Inter, and Noto Sans on this Linux one.
+//
+// **That is the face the web build gets, and it is not drawn the way the web
+// build draws it.** This used to end at "the same thing the web build does",
+// which holds for which face is chosen and for nothing after that. Glyphs here
+// are rasterised to greyscale coverage (`cosmic-text-0.15.0/src/swash.rs:65`):
+// there is no subpixel rendering, and with `web-colors` on that coverage is
+// blended with no gamma or contrast correction
+// (`iced_wgpu-0.14.0/src/text.rs:16-20`), where a browser on Windows normally
+// draws ClearType. At 10 and 11 px a regular stem is under a pixel wide and
+// rarely lands at full coverage, so a colour reads fainter here than the same
+// colour at the same size in SindriCAD, and a contrast ratio worked out from
+// the token values flatters every line of small text in this application.
 pub const FONT: Font = Font::with_name("Inter");
 pub const TEXT_SIZE: f32 = 13.0;
 pub const TEXT_SIZE_SMALL: f32 = 11.0;
@@ -380,6 +421,44 @@ pub fn section_heading(
         text_color: match status {
             Status::Hovered | Status::Pressed => TEXT,
             Status::Active | Status::Disabled => TEXT_MUTE,
+        },
+        ..Default::default()
+    }
+}
+
+/// An entry in a menu that drops from the bar, and the bar's own File and Help.
+///
+/// **`TEXT_DIM` at rest, as SindriCAD draws its menu bar.** These used
+/// [`section_heading`], which rests in `TEXT_MUTE`, and that put every menu
+/// item at 3.41:1 on the menu's [`PANEL_2`] and the two labels in the bar at
+/// 3.67:1 on [`PANEL`]: under the 4.5:1 a line of text needs, on the words a
+/// newcomer has to read before anything else. SindriCAD's bar buttons are
+/// `--text-dim` and its menu items `--text` (`src/styles.css:315-320` and
+/// `:365-379`). Both are `TEXT_DIM` here, at 6.46:1 and 6.96:1, which clears
+/// the bar and keeps a menu a tier below the `TEXT` of a dialog's title; going
+/// the rest of the way to SindriCAD's items would be one line below.
+///
+/// **A style of its own rather than a brighter `section_heading`**, because
+/// that one is shared with the panel's section headings and with every
+/// icon-only button in the body list, which all want the quieter rest.
+///
+/// Hovered and pressed lift to `TEXT`, as before. **Disabled drops to
+/// `TEXT_MUTE`**, as SindriCAD's disabled item does, and that is the one thing
+/// `section_heading` could not have done for a menu: its disabled colour is its
+/// rest colour, so a disabled entry would have read exactly like an enabled
+/// one. No entry is disabled today -- the File menu leaves out what it cannot
+/// do, as "Recover autosave" does -- so this is the rule for the first that is.
+pub fn menu_item(
+    _theme: &iced::Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    use iced::widget::button::Status;
+    iced::widget::button::Style {
+        background: None,
+        text_color: match status {
+            Status::Hovered | Status::Pressed => TEXT,
+            Status::Active => TEXT_DIM,
+            Status::Disabled => TEXT_MUTE,
         },
         ..Default::default()
     }
@@ -606,5 +685,30 @@ pub fn body_thumbnail(_theme: &iced::Theme) -> iced::widget::container::Style {
         background: Some(BG_DEEP.into()),
         border: iced::Border { color: LINE, width: 1.0, radius: RADIUS_SM.into() },
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use iced::widget::button::Status;
+
+    /// **A disabled menu entry is drawn in `TEXT_MUTE`, one at rest in
+    /// `TEXT_DIM` and one under the pointer in `TEXT`**: three states, three
+    /// colours.
+    ///
+    /// Asked of the style and not of the screen, because no entry is disabled
+    /// today and so no screen shows one. The style the menus used before this
+    /// one gave a disabled entry its rest colour, and the first entry that
+    /// could not be pressed would have looked as if it could.
+    #[test]
+    fn a_disabled_menu_entry_is_fainter_than_one_at_rest_which_is_fainter_than_one_pointed_at() {
+        let theme = theme();
+        let colour = |status: Status| menu_item(&theme, status).text_color;
+        assert_eq!(colour(Status::Disabled), TEXT_MUTE);
+        assert_eq!(colour(Status::Active), TEXT_DIM);
+        assert_eq!(colour(Status::Hovered), TEXT);
+        assert_eq!(colour(Status::Pressed), TEXT);
     }
 }

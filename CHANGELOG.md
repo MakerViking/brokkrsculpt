@@ -68,8 +68,9 @@ real hardware.
 
   Someone on Windows asked for this because they couldn't read the text, and
   they were right that there was no way to change it. They also said the
-  contrast is low. That's true of the faintest text, and this build doesn't
-  change it.
+  contrast is low. That's true of the faintest text, and this build brightens
+  it in the menus and in what a dialog asks you to decide (see Changed below);
+  hints and the status line are still in it.
 
   Driven on Linux (KDE Wayland, display scaling 1.5) at every step: the brush,
   the move handles, the cube and the menus all land under the pointer, and
@@ -107,6 +108,11 @@ real hardware.
   form comes out as a curve.
 
 ### Fixed
+
+- **The section headings in the properties panel now brighten under the
+  pointer.** BODIES, PATTERN, PEN and the rest were always meant to lift to
+  white when you point at them, which is how you can tell they fold, and they
+  never did. They look exactly as before until you point at one.
 
 - **A dialog or menu taller than its window now scrolls.** In a short window
   the welcome screen lost its Close button and both ticks, the right-click
@@ -226,6 +232,18 @@ real hardware.
   reading, strokes run at full pressure exactly as a mouse does.
 
 ### Changed
+
+- **What a dialog asks you to decide on is easier to read.** What deleting,
+  merging or splitting a body will cost, why an imported model is thought to
+  be lying down, and what a bug report will send and where were all in the
+  faintest grey the application has, which is fainter than a line of text
+  should be. They are now in the brighter grey the unsaved-changes prompt
+  already used. Hints, the shortcut list and the status line are unchanged.
+
+- **The File and Help menus are easier to read.** Their names in the title bar
+  and every entry in them were in that same faintest grey, and are now in the
+  brighter one, as SindriCAD draws its menu bar. They still light up under the
+  pointer as before.
 
 - **Bug reports now say how the display is set up:** the interface scale, the
   system's display scaling and the window size. The report that asked for

@@ -388,7 +388,7 @@ impl Brokkr {
                         .style(if self.top_menu == Some(menu) {
                             theme::tool_button_active
                         } else {
-                            theme::section_heading
+                            theme::menu_item
                         })
                         .on_press(Message::TopMenuToggled(menu)),
                 )
@@ -1262,11 +1262,17 @@ impl Brokkr {
             // in the box whose whole purpose is that it can be read. The
             // payload nearly always overflows 150 pixels, so the bar was
             // nearly always there.
+            //
+            // `TEXT_DIM` and not `TEXT_MUTE`, for the same reason: this is the
+            // one block of text in the application whose purpose is to be read
+            // before a decision, and ten-pixel monospace in the muted ink was
+            // 3.41:1 on this card, under the 4.5:1 a line of text needs. See
+            // `theme::TEXT_MUTE`.
             Some(report) => scroll_to_fit(
                 text(report.to_json())
                     .size(theme::CAPTION_SIZE)
                     .font(theme::MONO)
-                    .color(theme::TEXT_MUTE),
+                    .color(theme::TEXT_DIM),
             )
             .height(Length::Fixed(150.0))
             .into(),
@@ -1319,7 +1325,9 @@ impl Brokkr {
                         .to_string(),
                 })
                 .size(theme::CAPTION_SIZE)
-                .color(theme::TEXT_MUTE),
+                // A disclosure, so it is read before Send and not after: in
+                // `TEXT_DIM`, as every sentence a decision rests on is.
+                .color(theme::TEXT_DIM),
                 preview,
                 row![
                     action(
@@ -1364,7 +1372,7 @@ impl Brokkr {
             button(text(label).size(theme::TEXT_SIZE_SMALL))
                 .width(Length::Fill)
                 .padding(Padding { top: 3.0, bottom: 3.0, left: theme::S3, right: theme::S3 })
-                .style(theme::section_heading)
+                .style(theme::menu_item)
                 .on_press(message)
         };
         let separator = || {
@@ -1408,7 +1416,7 @@ impl Brokkr {
                                     left: theme::S3,
                                     right: theme::S3,
                                 })
-                                .style(theme::section_heading)
+                                .style(theme::menu_item)
                                 .on_press(Message::OpenRecent(path.clone())),
                         )
                     });
@@ -1991,7 +1999,9 @@ impl Brokkr {
                     crate::navcube::facing_label(up).to_lowercase()
                 ))
                 .size(theme::CAPTION_SIZE)
-                .color(theme::TEXT_MUTE),
+                // `TEXT_DIM`, like the line under it: the reader is being
+                // asked to judge this, so it cannot be the faint one.
+                .color(theme::TEXT_DIM),
                 text("Turning it is exact -- nothing is resampled -- and you can turn it back from the cube at any time.")
                     .size(theme::CAPTION_SIZE)
                     .color(theme::TEXT_DIM),
@@ -2984,7 +2994,13 @@ impl Brokkr {
                     theme::ICON_INLINE,
                     theme::TEXT_MUTE,
                 ),
-                text(which.title()).size(theme::CAPTION_SIZE).color(theme::TEXT_MUTE),
+                // **No colour of its own, and that is the whole of the hover.**
+                // A text's own colour beats the one its button hands down
+                // (`iced_core-0.14.0/src/widget/text.rs:355`), and this used to
+                // set `TEXT_MUTE` here -- the colour `section_heading` gives at
+                // rest anyway -- so the seven headings never lifted at all,
+                // while this comment and the style's both said they did.
+                text(which.title()).size(theme::CAPTION_SIZE),
             ]
             .align_y(Alignment::Center)
             .spacing(theme::S2),
@@ -3650,7 +3666,12 @@ impl Brokkr {
                     brokkr_core::DEFAULT_RECLAIM_BUDGET / (1024 * 1024),
                 ))
                 .size(theme::CAPTION_SIZE)
-                .color(theme::TEXT_MUTE),
+                // **The sentence the answer depends on, so `TEXT_DIM`.** It was
+                // `TEXT_MUTE`, 3.41:1 on this card, which is the colour of a
+                // hint you may skip; "this may not be recoverable" is not one.
+                // The merge and split cards below follow the same rule, and so
+                // does the unsaved-work prompt, which always did.
+                .color(theme::TEXT_DIM),
                 row![
                     answer("Delete", Message::BodyDeleteConfirmed, theme::danger_button),
                     answer("Cancel", Message::BodyDeleteCancelled, theme::tool_button),
@@ -3705,7 +3726,8 @@ impl Brokkr {
                     brokkr_core::DEFAULT_RECLAIM_BUDGET / (1024 * 1024),
                 ))
                 .size(theme::CAPTION_SIZE)
-                .color(theme::TEXT_MUTE),
+                // `TEXT_DIM`: see the delete card.
+                .color(theme::TEXT_DIM),
                 row![
                     answer("Merge", Message::BodyMergeConfirmed, theme::danger_button),
                     answer("Cancel", Message::BodyMergeCancelled, theme::tool_button),
@@ -3781,14 +3803,16 @@ impl Brokkr {
                 text(format!("{} is {} loose parts.", pending.name, plan.found()))
                     .size(theme::TEXT_SIZE)
                     .color(theme::TEXT),
-                text(detail).size(theme::CAPTION_SIZE).color(theme::TEXT_MUTE),
+                // Both in `TEXT_DIM`: see the delete card. What Split will
+                // leave is the whole of what this card is for.
+                text(detail).size(theme::CAPTION_SIZE).color(theme::TEXT_DIM),
                 text(if plan.bodies() == 1 {
                     "One body replaces it, and one undo puts it back.".to_string()
                 } else {
                     format!("{} bodies replace it, and one undo puts it back.", plan.bodies())
                 })
                 .size(theme::CAPTION_SIZE)
-                .color(theme::TEXT_MUTE),
+                .color(theme::TEXT_DIM),
                 row![
                     answer("Split", Message::BodySplitConfirmed, theme::danger_button),
                     answer("Cancel", Message::BodySplitCancelled, theme::tool_button),
@@ -4393,14 +4417,18 @@ mod tests {
     /// the application never draws with. It needs neither a display nor a
     /// GPU from the machine the suite runs on.
     ///
-    /// **Nothing here ever draws.** These tests say where things are and what
-    /// a press reaches. They say nothing about how anything looks, and a
-    /// layout is only as wide as the fonts on the machine that made it. So a
-    /// number asserted below comes from a token, a fixed size or the box the
-    /// layout itself gave a neighbour, and never from the width of a word or
-    /// from how many lines a label took: a machine with no text font at all
-    /// measures every glyph as a blank an em wide, and a label that is one
-    /// line everywhere else wraps to two there.
+    /// **Almost nothing here draws.** These tests say where things are and
+    /// what a press reaches, and a layout is only as wide as the fonts on the
+    /// machine that made it. So a number asserted below comes from a token, a
+    /// fixed size or the box the layout itself gave a neighbour, and never from
+    /// the width of a word or from how many lines a label took: a machine with
+    /// no text font at all measures every glyph as a blank an em wide, and a
+    /// label that is one line everywhere else wraps to two there.
+    ///
+    /// The exceptions are the few that say what colour a line of text is, and
+    /// they go through [`drawn`] and [`assert_drawn_in`], which say why they
+    /// can be trusted on any font and why they cannot run on a machine with
+    /// none.
     fn renderer() -> iced::Renderer {
         pollster::block_on(<iced::Renderer as Headless>::new(
             theme::FONT,
@@ -4561,6 +4589,184 @@ mod tests {
                 (published, captured)
             })
             .collect()
+    }
+
+    /// An element as the software renderer draws it, with what [`Found`] says
+    /// about its layout.
+    struct Drawn {
+        found: Found,
+        /// RGBA, row by row, one pixel per layout pixel.
+        pixels: Vec<u8>,
+        width: usize,
+        height: usize,
+    }
+
+    /// Lay an element out in `window`, give it one redraw with the pointer at
+    /// `pointer`, and draw it over `behind`.
+    ///
+    /// **The redraw is where a button's look comes from.** A button works out
+    /// whether it is under the pointer on every event, but only keeps the
+    /// answer on a redraw (`iced_widget-0.14.2/src/button.rs:342-360`), and one
+    /// that has never had one draws as disabled. So this sends exactly one,
+    /// with the pointer where the test puts it, which is what the window does
+    /// before every frame.
+    fn drawn(
+        element: &mut Element<'_, Message>,
+        window: Size,
+        pointer: Option<iced::Point>,
+        behind: iced::Color,
+    ) -> Drawn {
+        let mut renderer = renderer();
+        let mut tree = Tree::new(&*element);
+        let node =
+            element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, window));
+        let cursor =
+            pointer.map_or(iced::mouse::Cursor::Unavailable, iced::mouse::Cursor::Available);
+        let viewport = Rectangle::with_size(window);
+
+        let mut published = Vec::new();
+        let mut shell = iced::advanced::Shell::new(&mut published);
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(iced::time::Instant::now())),
+            Layout::new(&node),
+            cursor,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+
+        let mut found = Found::default();
+        element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme::theme(),
+            &iced::advanced::renderer::Style { text_color: theme::TEXT },
+            Layout::new(&node),
+            cursor,
+            &viewport,
+        );
+        let (width, height) = (window.width as u32, window.height as u32);
+        let pixels = renderer.screenshot(iced::Size::new(width, height), 1.0, behind);
+        assert_eq!(pixels.len(), width as usize * height as usize * 4, "not one pixel per point");
+        Drawn { found, pixels, width: width as usize, height: height as usize }
+    }
+
+    impl Drawn {
+        /// Every pixel any part of `area` falls on, as RGB.
+        fn within(&self, area: Rectangle) -> Vec<[i64; 3]> {
+            let left = area.x.floor().max(0.0) as usize;
+            let top = area.y.floor().max(0.0) as usize;
+            let right = ((area.x + area.width).ceil() as usize).min(self.width);
+            let bottom = ((area.y + area.height).ceil() as usize).min(self.height);
+            (top..bottom)
+                .flat_map(|y| (left..right).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let at = (y * self.width + x) * 4;
+                    let channel = |offset: usize| i64::from(self.pixels[at + offset]);
+                    [channel(0), channel(1), channel(2)]
+                })
+                .collect()
+        }
+
+        /// The colour most of `area` is, which in a box around a line of text
+        /// is the surface the text sits on: glyphs cover a small part of it.
+        fn surface(&self, area: Rectangle) -> [i64; 3] {
+            let mut counts = std::collections::HashMap::new();
+            for pixel in self.within(area) {
+                *counts.entry(pixel).or_insert(0_usize) += 1;
+            }
+            counts.into_iter().max_by_key(|(_, count)| *count).expect("an empty area").0
+        }
+
+        /// How much lighter than its surface `area` is, summed over every
+        /// pixel and all three channels.
+        fn ink(&self, area: Rectangle) -> i64 {
+            let surface = self.surface(area);
+            self.within(area)
+                .into_iter()
+                .map(|pixel| (0..3).map(|c| pixel[c] - surface[c]).sum::<i64>())
+                .sum()
+        }
+    }
+
+    /// Assert that the line of text whose words start with `starts` is drawn
+    /// in `colour`, in `drawn`.
+    ///
+    /// # By A/B, against the same words drawn in that colour on purpose
+    ///
+    /// Reading a pixel and comparing it to the token would not work: a stem at
+    /// ten pixels is rarely a whole pixel wide, so no pixel of a line of text
+    /// is the colour it was drawn in, and how close any comes depends on the
+    /// font. So this draws the same words a second time, in the same font and
+    /// size, in the same box and over the same surface, in `colour`, and
+    /// compares how much ink the two put down. The software renderer makes a
+    /// glyph's coverage its alpha and blends that straight over what is under
+    /// it (`iced_tiny_skia-0.14.0/src/text.rs:289-305`, drawn at `:223`), so
+    /// two runs of the same glyphs in the same place differ by colour alone,
+    /// pixel for pixel, and their ink is in the ratio of their colours' rise
+    /// above the surface. That makes the number asserted a fraction worked out
+    /// from the tokens -- `TEXT_MUTE` drawn where `TEXT_DIM` was meant comes to
+    /// about 0.64 -- and the same on any font.
+    ///
+    /// **On none it cannot run, and says so.** A machine with no text font
+    /// draws no glyphs, and both runs put down no ink at all. That fails
+    /// rather than passing, with a message that names the cause.
+    ///
+    /// `clip` is the visible part of the line, when it is in a scrollable that
+    /// shows only some of it.
+    fn assert_drawn_in(
+        drawn: &Drawn,
+        starts: &str,
+        style: (iced::Font, f32),
+        colour: iced::Color,
+        clip: Option<Rectangle>,
+    ) {
+        let (font, size) = style;
+        let matches: Vec<&(String, Rectangle)> =
+            drawn.found.texts.iter().filter(|(words, _)| words.starts_with(starts)).collect();
+        assert_eq!(matches.len(), 1, "{starts:?} is drawn {} times", matches.len());
+        let (words, bounds) = matches[0].clone();
+        let area =
+            clip.map_or(Some(bounds), |clip| bounds.intersection(&clip)).unwrap_or_else(|| {
+                panic!("{starts:?} at {bounds:?} is not inside the area it is clipped to")
+            });
+        let surface = drawn.surface(area);
+        let behind = iced::Color::from_rgb8(surface[0] as u8, surface[1] as u8, surface[2] as u8);
+
+        // Tall enough for the whole of the line even where `drawn` showed
+        // only part of it, so the two are wrapped and placed identically.
+        let window = Size::new(
+            drawn.width as f32,
+            (drawn.height as f32).max((bounds.y + bounds.height).ceil() + 1.0),
+        );
+        let mut reference: Element<'_, Message> = container(
+            text(words.clone())
+                .font(font)
+                .size(size)
+                .color(colour)
+                .width(bounds.width)
+                .height(bounds.height),
+        )
+        .padding(Padding { left: bounds.x, top: bounds.y, ..Padding::ZERO })
+        .into();
+        let reference = self::drawn(&mut reference, window, None, behind);
+        let placed = reference.found.texts.iter().find(|(each, _)| *each == words).map(|f| f.1);
+        assert_eq!(placed, Some(bounds), "the reference for {starts:?} was not laid out alike");
+
+        let (actual, wanted) = (drawn.ink(area), reference.ink(area));
+        assert!(
+            wanted > 0,
+            "{starts:?} put down no ink in {colour:?}: this machine has no font to draw it in, \
+             and this test cannot run without one"
+        );
+        let fraction = actual as f64 / wanted as f64;
+        assert!(
+            (fraction - 1.0).abs() < 0.03,
+            "{starts:?} is drawn at {fraction:.3} of the ink {colour:?} puts down on {behind:?}"
+        );
     }
 
     const PRESS: iced::mouse::Event = iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left);
@@ -5869,5 +6075,174 @@ mod tests {
             close_to((left + right) / 2.0, (from + to) / 2.0),
             "the offer is not half way between the tick and Close: {offer:?}"
         );
+    }
+
+    /// **A section heading lifts to `TEXT` under the pointer, and rests in
+    /// `TEXT_MUTE` as it always did.**
+    ///
+    /// The style said so and the comment on the heading said so, and neither
+    /// was true on screen: the title set `TEXT_MUTE` as its own colour, and a
+    /// text's own colour beats the one its button hands down. A test of the
+    /// style alone passed throughout, which is why this one draws it.
+    #[test]
+    fn a_section_heading_lifts_to_text_under_the_pointer_and_rests_where_it_was() {
+        let app = app();
+        let which = PanelSection::Export;
+        let window = Size::new(258.0, 80.0);
+        let caption = (theme::FONT, theme::CAPTION_SIZE);
+
+        let mut view = app.section(which, || text("inside").into());
+        let rest = drawn(&mut view, window, None, theme::PANEL);
+        assert_drawn_in(&rest, which.title(), caption, theme::TEXT_MUTE, None);
+
+        let over = centre(rest.found.text(which.title()));
+        let mut view = app.section(which, || text("inside").into());
+        let lit = drawn(&mut view, window, Some(over), theme::PANEL);
+        assert_drawn_in(&lit, which.title(), caption, theme::TEXT, None);
+    }
+
+    /// **Every sentence a decision on a card rests on is drawn in `TEXT_DIM`.**
+    ///
+    /// What a delete, a merge and a split will cost, what an imported model's
+    /// orientation was guessed from, and what a bug report sends and to whom.
+    /// Each was `TEXT_MUTE`, 3.41:1 on a card, which is under the 4.5:1 a line
+    /// of text needs and is the colour this application gives a hint you may
+    /// skip. The cards are raised the way the application raises them, so a
+    /// sentence that moved to another line of a card is still found.
+    #[test]
+    fn the_sentences_a_decision_rests_on_are_drawn_in_text_dim() {
+        use brokkr_core::PrimitiveKind;
+
+        let caption = (theme::FONT, theme::CAPTION_SIZE);
+        let window = Size::new(1024.0, 1600.0);
+        let check = |mut view: Element<'_, Message>, starts: &[&str]| {
+            let drawn = drawn(&mut view, window, None, theme::BG);
+            for starts in starts {
+                assert_drawn_in(&drawn, starts, caption, theme::TEXT_DIM, None);
+            }
+        };
+        // Two bodies with the upper one active, as `app.rs`'s own tests raise
+        // the delete and merge prompts.
+        let two_bodies = || {
+            let mut brokkr = app();
+            update(&mut brokkr, Message::PrimitiveAdded(PrimitiveKind::Cube));
+            let upper = brokkr.doc.nodes()[0].id;
+            update(&mut brokkr, Message::BodySelected(upper));
+            brokkr
+        };
+
+        let mut brokkr = two_bodies();
+        brokkr.delete_prompt_bytes = 0;
+        update(&mut brokkr, Message::BodyDeleted);
+        let pending = brokkr.pending_delete.as_ref().expect("the delete prompt was not raised");
+        check(brokkr.delete_card(pending), &["It holds "]);
+
+        let mut brokkr = two_bodies();
+        brokkr.merge_prompt_bytes = 0;
+        update(&mut brokkr, Message::BodyMergedDown);
+        let pending = brokkr.pending_merge.as_ref().expect("the merge prompt was not raised");
+        check(brokkr.merge_card(pending), &["Undoing it means keeping "]);
+
+        // One body in two loose parts: the cube is placed clear of the ball
+        // and merged into it.
+        let mut brokkr = two_bodies();
+        update(&mut brokkr, Message::BodyMergedDown);
+        update(&mut brokkr, Message::BodySplit);
+        let pending = brokkr.pending_split.as_ref().expect("the split preview was not raised");
+        let mut view = brokkr.split_card(pending);
+        let (_, found) = laid_out(&mut view, window);
+        // Both lines are worded by the plan, so they are found by what they
+        // say rather than by how they start: the volumes, and the undo.
+        let line = |saying: &str| {
+            let lines: Vec<String> = found
+                .texts
+                .iter()
+                .filter(|(words, _)| words.contains(saying))
+                .map(|(words, _)| words.clone())
+                .collect();
+            assert_eq!(lines.len(), 1, "{saying:?} is on {} lines of the split card", lines.len());
+            lines[0].clone()
+        };
+        let (volumes, undo) = (line("mm³"), line("one undo puts it back"));
+        check(brokkr.split_card(pending), &[&volumes, &undo]);
+
+        let brokkr = app();
+        check(brokkr.orient_prompt_card(brokkr_core::Facing::Back), &["It stands on a flat base"]);
+
+        // With a description typed, which is what adds the payload preview.
+        let mut brokkr = app();
+        update(&mut brokkr, Message::BugReportOpened);
+        brokkr.bug_report.as_mut().expect("the card opened").description =
+            iced::widget::text_editor::Content::with_text("the text is too small to read");
+        assert!(brokkr.assemble_report().is_some(), "no description, so no preview");
+        let mut view = brokkr.bug_report_card(brokkr.bug_report.as_ref().expect("still open"));
+        let drawn = drawn(&mut view, window, None, theme::BG);
+        assert_drawn_in(
+            &drawn,
+            "Sent anonymously to tinkeratlas.com",
+            caption,
+            theme::TEXT_DIM,
+            None,
+        );
+        // The payload is in a box that shows only its first 150 pixels, and
+        // those are what is compared.
+        let payload = drawn
+            .found
+            .texts
+            .iter()
+            .find(|(words, _)| words.starts_with("{\"product\""))
+            .map(|(_, bounds)| *bounds)
+            .expect("no payload in the preview");
+        let (preview, _) = drawn
+            .found
+            .scrollables
+            .iter()
+            .copied()
+            .find(|(_, content)| *content == payload)
+            .expect("no scrollable holds the payload alone");
+        assert_drawn_in(
+            &drawn,
+            "{\"product\"",
+            (theme::MONO, theme::CAPTION_SIZE),
+            theme::TEXT_DIM,
+            Some(preview),
+        );
+    }
+
+    /// **The menus rest in `TEXT_DIM` and lift to `TEXT` under the pointer**:
+    /// File and Help in the bar, and the entries of both menus, a recent file
+    /// among them.
+    ///
+    /// All of them rested in `TEXT_MUTE`, 3.41:1 on the menu and 3.67:1 on
+    /// the bar, because they borrowed the section headings' style. Each now
+    /// has `theme::menu_item`, and this says it reached the screen.
+    #[test]
+    fn the_menus_rest_in_text_dim_and_lift_to_text_under_the_pointer() {
+        fn both_ways<'a>(view: impl Fn() -> Element<'a, Message>, label: &str) {
+            let window = Size::new(1024.0, 768.0);
+            let small = (theme::FONT, theme::TEXT_SIZE_SMALL);
+            let rest = drawn(&mut view(), window, None, theme::BG);
+            assert_drawn_in(&rest, label, small, theme::TEXT_DIM, None);
+            let over = centre(rest.found.text(label));
+            let lit = drawn(&mut view(), window, Some(over), theme::BG);
+            assert_drawn_in(&lit, label, small, theme::TEXT, None);
+        }
+
+        let mut brokkr = app();
+        // Recorded into a list with no file behind it, so nothing is written
+        // anywhere.
+        let mut recent = crate::recent::Recent::load_from(None);
+        recent.record(&crate::paths::absolute("models/a-recent-sculpt.brokkr"));
+        brokkr.recent = recent;
+
+        for label in ["File", "Help"] {
+            both_ways(|| brokkr.header(), label);
+        }
+        for label in ["Open…", "Save As…", "a-recent-sculpt.brokkr"] {
+            both_ways(|| brokkr.top_menu_panel(TopMenu::File), label);
+        }
+        for label in ["Welcome screen", "Report a bug…"] {
+            both_ways(|| brokkr.top_menu_panel(TopMenu::Help), label);
+        }
     }
 }
